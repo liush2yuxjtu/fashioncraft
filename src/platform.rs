@@ -76,13 +76,17 @@ impl Instant {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let delta_ms = self.ms - earlier.ms;
-            if delta_ms.is_finite() && delta_ms > 0.0 {
-                Duration::from_secs_f64(delta_ms * 1e-3)
-            } else {
-                Duration::ZERO
-            }
+            duration_from_millis(self.ms - earlier.ms)
         }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn duration_from_millis(delta_ms: f64) -> Duration {
+    if delta_ms > 0.0 {
+        Duration::try_from_secs_f64(delta_ms * 1e-3).unwrap_or(Duration::MAX)
+    } else {
+        Duration::ZERO
     }
 }
 
@@ -244,6 +248,19 @@ mod tests {
         let start = Instant::now();
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::ZERO);
+    }
+
+    #[test]
+    fn host_clock_delta_saturates_and_preserves_normal_values() {
+        assert_eq!(
+            duration_from_millis(1250.5),
+            Duration::from_micros(1_250_500)
+        );
+        assert_eq!(duration_from_millis(f64::MAX), Duration::MAX);
+        assert_eq!(duration_from_millis(f64::INFINITY), Duration::MAX);
+        for invalid in [0.0, -1.0, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(duration_from_millis(invalid), Duration::ZERO);
+        }
     }
 
     #[test]

@@ -74,25 +74,15 @@ impl Connection {
 }
 
 /// A fresh random token, 32 hexadecimal characters.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_token() -> String {
     let mut bytes = [0u8; 16];
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        getrandom::fill(&mut bytes).unwrap_or_else(|_| {
-            // Without the system's randomness, the clock and the process still make it unguessable
-            // enough for a loopback port that only lives while the window is open.
-            let nanos = crate::platform::unix_timestamp_nanos();
-            bytes.copy_from_slice(&(nanos ^ u128::from(std::process::id())).to_le_bytes());
-        });
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    getrandom::fill(&mut bytes).unwrap_or_else(|_| {
+        // Without the system's randomness, the clock and the process still make it unguessable
+        // enough for a loopback port that only lives while the window is open.
         let nanos = crate::platform::unix_timestamp_nanos();
-        bytes.copy_from_slice(&(nanos ^ (u128::from(n) << 64)).to_le_bytes());
-    }
+        bytes.copy_from_slice(&(nanos ^ u128::from(std::process::id())).to_le_bytes());
+    });
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

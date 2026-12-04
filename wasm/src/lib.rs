@@ -78,6 +78,12 @@ pub fn compile_spec_to_template_json(
     session::compile_spec_to_template_json(spec_json, body_json.as_deref()).map_err(js_err)
 }
 
+/// Measures the selected reference mannequin. Girths are in cm and landmarks are in metres.
+#[wasm_bindgen(js_name = "measureBody")]
+pub fn measure_body(body_json: Option<String>) -> Result<String, JsValue> {
+    session::measure_body(body_json.as_deref()).map_err(js_err)
+}
+
 /// Renders a 2D pattern layout SVG for a `GarmentTemplate` JSON.
 #[wasm_bindgen(js_name = "templateToSvg")]
 pub fn template_to_svg(template_json: &str) -> Result<String, JsValue> {
@@ -100,6 +106,12 @@ pub fn template_to_dxf(template_json: &str) -> Result<String, JsValue> {
 #[wasm_bindgen(js_name = "importDxfToTemplateJson")]
 pub fn import_dxf_to_template_json(dxf_text: &str) -> Result<String, JsValue> {
     session::import_dxf_to_template_json(dxf_text).map_err(js_err)
+}
+
+/// Imports DXF geometry and reports unsupported entities and the absence of sewing.
+#[wasm_bindgen(js_name = "importDxfWithReportJson")]
+pub fn import_dxf_with_report_json(dxf_text: &str) -> Result<String, JsValue> {
+    session::import_dxf_with_report_json(dxf_text).map_err(js_err)
 }
 
 /// Stateful 2D/3D garment compilation and CPU VBD+OGC draping session.
@@ -142,9 +154,10 @@ impl DrapeSession {
         Ok(Self { inner })
     }
 
-    /// Advances the CPU VBD+OGC cloth solver by `count` steps and returns JSON metrics.
+    /// Advances the CPU VBD+OGC solver by an integer count from 0 to 240.
+    /// Zero reports the current state without advancing it.
     #[wasm_bindgen]
-    pub fn step(&mut self, count: u32) -> Result<String, JsValue> {
+    pub fn step(&mut self, count: f64) -> Result<String, JsValue> {
         self.inner.step(count).map_err(js_err)
     }
 
@@ -202,7 +215,7 @@ impl DrapeSession {
         self.inner.avatar_indices_u32()
     }
 
-    /// Serializes the active `GarmentTemplate` as JSON.
+    /// Serializes the authored `GarmentTemplate` with its editable grading rules.
     #[wasm_bindgen(js_name = "templateJson")]
     pub fn template_json(&self) -> Result<String, JsValue> {
         self.inner.template_json().map_err(js_err)

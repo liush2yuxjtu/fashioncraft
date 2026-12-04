@@ -4,13 +4,12 @@ use fashioncraft::{
     agent_check, agent_ops,
     avatar::{MeshCollider, SurfaceMesh},
     avatar_maker::{MacroBody, MacroTargets, MadeBody},
-    body_comfort,
     garment::{
         CompiledGarment, GarmentTemplate, appearance,
         dxf_aama::{self, Dialect, ReadOptions, Units, WriteOptions, template as dxf_template},
-        export,
+        export, grading,
         meshing::MeshingSettings,
-        presets,
+        presets, sdf_arrange,
     },
     garment_spec::{self, Body, GarmentSpec},
     gltf_export::{self, GltfScene},
@@ -20,11 +19,11 @@ use fashioncraft::{
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 /// Optional parametric avatar configuration accepted by WASM entry points.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BodyOptions {
     /// `"mannequin"` (default) builds a MakeHuman body; `"none"` drapes without an avatar.
     pub mode: Option<String>,
@@ -48,7 +47,7 @@ pub struct BodyOptions {
 
 /// Optional VBD+OGC simulation configuration accepted by [`Session`].
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SimOptions {
     /// Timestep in seconds (default `1/120`).
     pub dt: Option<f64>,
@@ -56,11 +55,12 @@ pub struct SimOptions {
     pub iterations: Option<usize>,
     /// Coulomb friction coefficient (default `0.3`).
     pub friction: Option<f64>,
-    /// Contact clearance radius offset in metres (default `0.0`).
-    pub contact_clearance: Option<f64>,
 }
 
-/// Summary returned after advancing a [`Session`] by one or more steps.
+/// Largest number of synchronous solver steps accepted by one call.
+pub const MAX_STEP_BATCH: u32 = 240;
+
+/// Summary returned after asking a [`Session`] to advance.
 #[derive(Clone, Debug, Serialize)]
 pub struct StepReport {
     pub steps_executed: u32,
@@ -202,12 +202,13 @@ fn parse_sim_options(sim_json: Option<&str>) -> Result<SimOptions, String> {
 }
 
 fn build_avatar(options: &BodyOptions) -> Result<Option<(MadeBody, Body)>, String> {
-    if options
-        .mode
-        .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("none"))
-    {
-        return Ok(None);
+    if let Some(mode) = options.mode.as_deref() {
+        if mode.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        if !mode.eq_ignore_ascii_case("mannequin") {
+            return Err(format!("Unknown body mode {mode:?}; use mannequin or none"));
+        }
     }
     let targets = MacroTargets::bundled()?;
     let gender = options.gender.unwrap_or(0.0).clamp(0.0, 1.0);
@@ -229,11 +230,94 @@ fn build_avatar(options: &BodyOptions) -> Result<Option<(MadeBody, Body)>, Strin
         settings.cupsize = c.clamp(0.0, 1.0);
     }
     if let Some(cm) = options.height_cm {
-        settings.height = targets.height_for(&settings, cm)?;
+        settings.height = match targets.height_for(&settings, cm) {
+            Ok(height) => height,
+            Err(_) if (152.0..=192.0).contains(&cm) => {
+                // At the ends of the studio's height range the selected morph can run out of
+                // travel. Use its nearest shape and resize the whole surface and skeleton.
+                let shortest = MacroBody {
+                    height: 0.0,
+                    ..settings
+                };
+                if cm < targets.height_cm(&shortest)? {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            Err(error) => return Err(error),
+        };
     }
-    let made = targets.make(&settings)?;
+    let mut made = targets.make(&settings)?;
+    if let Some(cm) = options.height_cm {
+        let height = made
+            .surface
+            .vertices
+            .iter()
+            .map(|v| v.y)
+            .fold(0.0_f64, f64::max);
+        let scale = cm * 0.01 / height;
+        for v in made
+            .surface
+            .vertices
+            .iter_mut()
+            .chain(made.joints.values_mut())
+        {
+            *v *= scale;
+        }
+    }
     let body = Body::measure(&made.surface, &made.joints)?;
     Ok(Some((made, body)))
+}
+
+fn body_measurements(body: &Body) -> Value {
+    let arm = |side: usize| {
+        let [shoulder, elbow] = body.arms[side];
+        let wrist = body.wrists[side];
+        json!({
+            "shoulder": shoulder,
+            "elbow": elbow,
+            "wrist": wrist,
+            "axis": (wrist - shoulder).normalize(),
+        })
+    };
+    json!({
+        "height_cm": body.height * 100.0,
+        "bust_cm": body.bust * 100.0,
+        "waist_cm": body.waist * 100.0,
+        "hip_cm": body.hip * 100.0,
+        "arm_cm": body.arm * 100.0,
+        "upper_arm_cm": body.upper_arm_girth * 100.0,
+        "wrist_cm": body.wrist_girth * 100.0,
+        "neck_cm": body.neck_girth * 100.0,
+        "landmarks_m": {
+            "floor_y": body.floor_y,
+            "shoulder_y": body.shoulder_y,
+            "shoulder_x": body.shoulders / 2.0,
+            "underarm_y": body.underarm_y,
+            "bust_y": body.bust_y,
+            "waist_y": body.waist_y,
+            "hip_y": body.hip_y,
+            "torso_front_z": body.torso_z[0],
+            "torso_back_z": body.torso_z[1],
+            "positive_x_arm": arm(0),
+            "negative_x_arm": arm(1),
+        }
+    })
+}
+
+pub fn measure_body(body_json: Option<&str>) -> Result<String, String> {
+    let mut options = parse_body_options(body_json)?;
+    // The placement checkbox controls collision, not the studio's reference measurements.
+    if options
+        .mode
+        .as_deref()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("none"))
+    {
+        options.mode = None;
+    }
+    let (_, body) = build_avatar(&options)?.ok_or("Body measurements require a mannequin")?;
+    serde_json::to_string(&body_measurements(&body)).map_err(|e| e.to_string())
 }
 
 fn parse_template(template_json: &str) -> Result<GarmentTemplate, String> {
@@ -278,25 +362,60 @@ pub fn compile_spec_to_template_json(
     serde_json::to_string_pretty(&compiled.template).map_err(|e| e.to_string())
 }
 
+// Return an export/simulation view without grading. The original stays editable.
+fn resolved_size(template: &GarmentTemplate) -> Result<Option<GarmentTemplate>, String> {
+    let Some(grading) = &template.grading else {
+        return Ok(None);
+    };
+    grading.validate()?;
+    Ok(Some(match grading::apply::view(template)? {
+        Some(active) => active,
+        None => {
+            let mut base = template.clone();
+            base.grading = None;
+            base
+        }
+    }))
+}
+
+fn read_pattern_template(template_json: &str) -> Result<GarmentTemplate, String> {
+    let authored = parse_template(template_json)?;
+    let pattern = resolved_size(&authored)?.unwrap_or(authored);
+    pattern.compile()?;
+    Ok(pattern)
+}
+
 pub fn template_to_svg(template_json: &str) -> Result<String, String> {
-    let template = parse_template(template_json)?;
-    template.compile()?;
+    let template = read_pattern_template(template_json)?;
     Ok(export::pattern_svg(&template))
 }
 
 pub fn template_to_print_svg(template_json: &str) -> Result<String, String> {
-    let template = parse_template(template_json)?;
-    template.compile()?;
+    let template = read_pattern_template(template_json)?;
     export::print_pattern_svg(&template)
 }
 
 pub fn template_to_dxf(template_json: &str) -> Result<String, String> {
-    let template = parse_template(template_json)?;
-    template.compile()?;
+    let template = read_pattern_template(template_json)?;
     export_template_dxf(&template)
 }
 
 pub fn import_dxf_to_template_json(dxf_text: &str) -> Result<String, String> {
+    let (template, _) = import_dxf(dxf_text)?;
+    serde_json::to_string_pretty(&template).map_err(|e| e.to_string())
+}
+
+pub fn import_dxf_with_report_json(dxf_text: &str) -> Result<String, String> {
+    let (template, issues) = import_dxf(dxf_text)?;
+    serde_json::to_string_pretty(&json!({
+        "template": template,
+        "issues": issues,
+        "notice": "DXF imports 2D pattern geometry with no sewing relationships. Add seams in an editor before draping."
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn import_dxf(dxf_text: &str) -> Result<(GarmentTemplate, Vec<dxf_aama::Issue>), String> {
     let pattern_file = dxf_aama::read(dxf_text, ReadOptions::default())?;
     if pattern_file.pieces.is_empty() {
         return Err("No pattern pieces found in DXF".into());
@@ -316,7 +435,7 @@ pub fn import_dxf_to_template_json(dxf_text: &str) -> Result<String, String> {
         MeshingSettings::default(),
         DVec3::new(0.0, 1.2, 0.2),
     )?;
-    serde_json::to_string_pretty(&edit.template).map_err(|e| e.to_string())
+    Ok((edit.template, pattern_file.issues))
 }
 
 fn export_template_dxf(template: &GarmentTemplate) -> Result<String, String> {
@@ -360,11 +479,14 @@ fn compute_vertex_normals(positions: &[DVec3], triangles: &[[usize; 3]]) -> Vec<
 /// Interactive in-memory garment compilation and CPU VBD+OGC draping session.
 pub struct Session {
     template: GarmentTemplate,
+    active_size: Option<GarmentTemplate>,
     garment: Arc<CompiledGarment>,
+    initial_state: State,
     state: State,
+    separated_at_load: bool,
     solver: VbdSolver,
     settings: VbdSettings,
-    avatar: Option<SurfaceMesh>,
+    avatar: Option<Arc<SurfaceMesh>>,
     collider: Option<Arc<MeshCollider>>,
     body: Option<Body>,
     spec_summary: Option<String>,
@@ -433,21 +555,41 @@ impl Session {
         };
         settings.validate()?;
 
-        let garment = Arc::new(template.compile()?);
-        let state = garment.initial_state.clone();
+        let active_size = resolved_size(&template)?;
+        let pattern = active_size.as_ref().unwrap_or(&template);
+        let garment = Arc::new(pattern.compile()?);
+        let mut state = garment.initial_state.clone();
         let (avatar, body, collider) = match avatar_pair {
             Some((made, body)) => {
-                let surface = Arc::new(made.surface.clone());
-                let clearance = sim_opts.contact_clearance.unwrap_or(0.0);
-                let collider = Arc::new(MeshCollider::with_clearance(surface, 1.0e5, clearance)?);
-                (Some(made.surface), Some(body), Some(collider))
+                let surface = Arc::new(made.surface);
+                let collider = Arc::new(MeshCollider::new(
+                    surface.clone(),
+                    settings.contact.stiffness,
+                )?);
+                (Some(surface), Some(body), Some(collider))
             }
             None => (None, None, None),
         };
-        let solver = VbdSolver::new(garment.clone(), avatar.as_ref(), &state)?;
+        let mut separated_at_load = false;
+        let solver = match VbdSolver::new(garment.clone(), avatar.as_deref(), &state) {
+            Err(error) if collider.is_some() && error.starts_with("OGC initial") => {
+                sdf_arrange::separate_for_ogc(
+                    pattern,
+                    &garment,
+                    &mut state,
+                    collider.as_deref(),
+                    &[],
+                    sdf_arrange::ArrangeOptions::from_contact_radius(settings.contact.radius),
+                )
+                .map_err(|separation| format!("{error}; arrangement failed: {separation}"))?;
+                separated_at_load = true;
+                VbdSolver::new(garment.clone(), avatar.as_deref(), &state)?
+            }
+            result => result?,
+        };
 
-        let front_triangles = gltf_export::front_triangles(&template, &garment);
-        let appearances = appearance::bind(&template, &garment);
+        let front_triangles = gltf_export::front_triangles(pattern, &garment);
+        let appearances = appearance::bind(pattern, &garment);
         let mut cloth_colors = Vec::with_capacity(garment.mesh.masses.len() * 3);
         for &slot in &garment.vertex_material {
             let rgb = appearances
@@ -458,7 +600,7 @@ impl Session {
             cloth_colors.push(f32::from(rgb[1]) / 255.0);
             cloth_colors.push(f32::from(rgb[2]) / 255.0);
         }
-        let uvs = gltf_export::texture_coordinates(&template, &garment);
+        let uvs = gltf_export::texture_coordinates(pattern, &garment);
         let mut cloth_uvs = Vec::with_capacity(uvs.len() * 2);
         for uv in uvs {
             cloth_uvs.push(uv.x as f32);
@@ -471,8 +613,11 @@ impl Session {
 
         Ok(Self {
             template,
+            active_size,
             garment,
+            initial_state: state.clone(),
             state,
+            separated_at_load,
             solver,
             settings,
             avatar,
@@ -489,18 +634,21 @@ impl Session {
         })
     }
 
-    pub fn step(&mut self, count: u32) -> Result<String, String> {
-        let count = count.max(1);
+    pub fn step(&mut self, count: f64) -> Result<String, String> {
+        if !(0.0..=f64::from(MAX_STEP_BATCH)).contains(&count) || count.fract() != 0.0 {
+            return Err(format!(
+                "Step count must be an integer from 0 to {MAX_STEP_BATCH}"
+            ));
+        }
+        let count = count as u32;
         let mut step_ms = 0.0;
-        let mut last = None;
         for _ in 0..count {
             let metrics = self.solver.step(&mut self.state, &self.settings, None)?;
             step_ms += metrics.step_ms;
             self.total_steps += 1;
-            last = Some(metrics);
+            self.last_metrics = Some(metrics);
         }
-        self.last_metrics = last.clone();
-        let m = last.expect("count >= 1");
+        let metrics = self.last_metrics.as_ref();
         let max_seam_gap_m = self
             .garment
             .seams
@@ -512,10 +660,10 @@ impl Session {
             total_steps: self.total_steps,
             sim_time_s: self.state.time,
             step_ms,
-            residual_rms_n: m.residual_rms_n,
+            residual_rms_n: metrics.and_then(|m| m.residual_rms_n),
             max_seam_gap_m,
-            contacts: m.contacts,
-            contact_terms: m.contact_terms,
+            contacts: metrics.map_or(0, |m| m.contacts),
+            contact_terms: metrics.map_or(0, |m| m.contact_terms),
             vertices: self.state.x.len(),
             triangles: self.front_triangles.len(),
         };
@@ -523,8 +671,10 @@ impl Session {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        self.state = self.garment.initial_state.clone();
-        self.solver = VbdSolver::new(self.garment.clone(), self.avatar.as_ref(), &self.state)?;
+        let state = self.initial_state.clone();
+        let solver = VbdSolver::new(self.garment.clone(), self.avatar.as_deref(), &state)?;
+        self.state = state;
+        self.solver = solver;
         self.total_steps = 0;
         self.last_metrics = None;
         Ok(())
@@ -596,30 +746,60 @@ impl Session {
         serde_json::to_string_pretty(&self.template).map_err(|e| e.to_string())
     }
 
+    fn pattern(&self) -> &GarmentTemplate {
+        self.active_size.as_ref().unwrap_or(&self.template)
+    }
+
     pub fn pattern_svg(&self) -> String {
-        export::pattern_svg(&self.template)
+        export::pattern_svg(self.pattern())
     }
 
     pub fn print_pattern_svg(&self) -> Result<String, String> {
-        export::print_pattern_svg(&self.template)
+        export::print_pattern_svg(self.pattern())
     }
 
     pub fn export_dxf(&self) -> Result<String, String> {
-        export_template_dxf(&self.template)
+        export_template_dxf(self.pattern())
     }
 
     pub fn export_obj(&self) -> String {
         export::obj(&self.garment, &self.state)
     }
 
+    fn omitted_glb_assets(&self) -> BTreeSet<&str> {
+        self.pattern()
+            .fabric_appearance
+            .values()
+            .filter_map(|appearance| appearance.texture.as_ref())
+            .flat_map(|texture| {
+                [
+                    Some(texture.asset_id.as_str()),
+                    texture.normal_asset_id.as_deref(),
+                    texture.roughness_asset_id.as_deref(),
+                    texture.metalness_asset_id.as_deref(),
+                    texture.opacity_asset_id.as_deref(),
+                    texture.displacement_asset_id.as_deref(),
+                    texture.occlusion_asset_id.as_deref(),
+                ]
+            })
+            .flatten()
+            .collect()
+    }
+
     pub fn export_glb(&self, include_avatar: bool) -> Result<Vec<u8>, String> {
+        let mut template = Cow::Borrowed(self.pattern());
+        if !self.omitted_glb_assets().is_empty() {
+            for appearance in template.to_mut().fabric_appearance.values_mut() {
+                appearance.texture = None;
+            }
+        }
         let scene = GltfScene {
-            template: &self.template,
+            template: &template,
             garment: &self.garment,
             state: &self.state,
             images: &[],
             avatar: if include_avatar {
-                self.avatar.as_ref()
+                self.avatar.as_deref()
             } else {
                 None
             },
@@ -635,15 +815,7 @@ impl Session {
             .iter()
             .map(|s| s.max_gap(&self.state.x))
             .fold(0.0_f64, f64::max);
-        let body_measurements = self.body.as_ref().map(|b| {
-            json!({
-                "height_cm": (b.height * 1000.0).round() / 10.0,
-                "bust_cm": (b.bust * 1000.0).round() / 10.0,
-                "waist_cm": (b.waist * 1000.0).round() / 10.0,
-                "hip_cm": (b.hip * 1000.0).round() / 10.0,
-                "arm_cm": (b.arm * 1000.0).round() / 10.0,
-            })
-        });
+        let body_measurements = self.body.as_ref().map(body_measurements);
         let summary = json!({
             "name": self.template.name,
             "summary": self.spec_summary,
@@ -656,6 +828,8 @@ impl Session {
             "avatar_vertices": self.avatar.as_ref().map_or(0, |a| a.vertices.len()),
             "avatar_triangles": self.avatar.as_ref().map_or(0, |a| a.triangles.len()),
             "body_measurements": body_measurements,
+            "separated_at_load": self.separated_at_load,
+            "glb_omitted_assets": self.omitted_glb_assets(),
             "total_steps": self.total_steps,
             "sim_time_s": self.state.time,
             "max_seam_gap_m": max_seam_gap_m,
@@ -664,7 +838,7 @@ impl Session {
         serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
     }
 
-    pub fn check_garment_json(&self) -> String {
+    fn check_input(&self) -> agent_check::Input<'_> {
         let body_cm = self.body.as_ref().map(|b| {
             [
                 b.height * 100.0,
@@ -675,8 +849,8 @@ impl Session {
                 0.0,
             ]
         });
-        let report = agent_check::check(&agent_check::Input {
-            template: &self.template,
+        agent_check::Input {
+            template: self.pattern(),
             live: agent_ops::Live {
                 garment: &self.garment,
                 x: &self.state.x,
@@ -686,24 +860,32 @@ impl Session {
             body: self.collider.as_deref(),
             pressure: None,
             body_cm,
-        });
+        }
+    }
+
+    pub fn check_garment_json(&self) -> String {
+        let input = self.check_input();
+        let comfort = (input.live.simulated && input.body.is_some())
+            .then(|| input.evaluate_comfort(&self.settings.contact))
+            .transpose();
+        let mut report = input.check_with_comfort(comfort.as_ref().ok().and_then(Option::as_ref));
+        if let Err(error) = comfort {
+            report["ok"] = json!(false);
+            report["comfort_error"] = json!(error);
+            if let Some(problems) = report["problems"].as_array_mut() {
+                problems.push(json!(format!("Comfort evaluation failed: {error}")));
+            }
+        }
         serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
     }
 
     pub fn comfort_json(&self) -> Result<String, String> {
-        let avatar = self
-            .avatar
-            .as_ref()
-            .ok_or_else(|| "Comfort evaluation requires an avatar".to_owned())?;
-        let trims = body_comfort::trim_sites(&self.template, &self.garment, &self.state.x);
-        let report = body_comfort::evaluate_static(
-            &self.garment,
-            &self.state.x,
-            avatar,
-            &self.settings.contact,
-            &trims,
-            true,
-        )?;
+        if self.avatar.is_none() {
+            return Err("Comfort evaluation requires an avatar".into());
+        }
+        let report = self
+            .check_input()
+            .evaluate_comfort(&self.settings.contact)?;
         let max_pressure_pa = report.instant_pa.iter().copied().fold(0.0_f64, f64::max);
         let hotspots: Vec<Value> = report
             .hotspots
@@ -747,6 +929,127 @@ mod tests {
         assert!(schema.is_object());
     }
 
+    const GRADED_PANEL: &str = include_str!("../tests/fixtures/graded-panel.json");
+
+    #[test]
+    fn active_grade_drives_simulation_and_pattern_exports() {
+        let mut session =
+            Session::from_template(GRADED_PANEL, Some(r#"{"mode":"none"}"#), None).unwrap();
+        let width = session
+            .state
+            .x
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((width - 0.2).abs() < 1e-10);
+        assert!(session.step(1.0).is_ok());
+
+        let svg = session.pattern_svg();
+        // At the preview's fixed 280 px panel height, the horizontal extent is 2/3 of it.
+        let bounds = svg.split("fill=\"#233d47\"").next().unwrap();
+        let attr = |name: &str| -> f64 {
+            bounds
+                .rsplit_once(&format!("{name}=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+                .parse()
+                .unwrap()
+        };
+        assert!((attr("width") / attr("height") - 2.0 / 3.0).abs() < 1e-8);
+        assert!(
+            session
+                .print_pattern_svg()
+                .unwrap()
+                .contains("200.0 × 300.0 mm")
+        );
+        let dxf = session.export_dxf().unwrap();
+        let (imported, _) = import_dxf(&dxf).unwrap();
+        assert!((imported.panels[0].pattern.width - 0.2).abs() < 1e-8);
+
+        let authored = parse_template(&session.template_json().unwrap()).unwrap();
+        assert_eq!(authored.panels[0].pattern.width, 0.15);
+        assert_eq!(
+            authored.grading,
+            parse_template(GRADED_PANEL).unwrap().grading
+        );
+        assert_eq!(template_to_svg(GRADED_PANEL).unwrap(), svg);
+        assert!(
+            template_to_print_svg(GRADED_PANEL)
+                .unwrap()
+                .contains("200.0 × 300.0 mm")
+        );
+        assert!(
+            (import_dxf(&template_to_dxf(GRADED_PANEL).unwrap())
+                .unwrap()
+                .0
+                .panels[0]
+                .pattern
+                .width
+                - 0.2)
+                .abs()
+                < 1e-8
+        );
+    }
+
+    #[test]
+    fn step_validation_and_unknown_options() {
+        let no_avatar = Some(r#"{"mode":"none"}"#);
+        let mut session = Session::from_template(GRADED_PANEL, no_avatar, None).unwrap();
+        session.step(1.0).unwrap();
+        let before = session.cloth_positions_f32();
+        let time = session.state.time;
+        for invalid in [
+            -1.0,
+            0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::from(MAX_STEP_BATCH) + 1.0,
+        ] {
+            assert!(session.step(invalid).is_err());
+        }
+        let report: Value = serde_json::from_str(&session.step(0.0).unwrap()).unwrap();
+        assert_eq!(report["steps_executed"], 0);
+        assert_eq!(report["total_steps"], 1);
+        assert_eq!(session.cloth_positions_f32(), before);
+        assert_eq!(session.state.time, time);
+        assert!(
+            parse_sim_options(Some(r#"{"contact_clearance":0.01}"#))
+                .unwrap_err()
+                .contains("unknown field")
+        );
+        assert!(
+            parse_body_options(Some(r#"{"weightt":0.2}"#))
+                .unwrap_err()
+                .contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn glb_falls_back_to_colors_and_reports_missing_assets() {
+        let mut raw: Value = serde_json::from_str(GRADED_PANEL).unwrap();
+        raw["fabric_appearance"] = json!({
+            "plain": { "color_srgb": [24, 68, 96], "roughness": 0.8,
+                "texture": { "asset_id": "fabric", "normal_asset_id": "normal", "width_mm": 50, "height_mm": 60 }
+            }
+        });
+        let session =
+            Session::from_template(&raw.to_string(), Some(r#"{"mode":"none"}"#), None).unwrap();
+        assert_eq!(
+            session.omitted_glb_assets(),
+            BTreeSet::from(["fabric", "normal"])
+        );
+        let glb = session.export_glb(false).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let scene: Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let material = &scene["materials"][0]["pbrMetallicRoughness"];
+        assert!(material["baseColorFactor"].is_array());
+        assert!(material.get("baseColorTexture").is_none());
+        assert!(session.template_json().unwrap().contains("normal_asset_id"));
+    }
+
     #[test]
     fn spec_compile_drape_and_export_roundtrip() {
         let spec =
@@ -758,7 +1061,7 @@ mod tests {
         assert!(initial_summary["avatar_vertices"].as_u64().unwrap() > 1000);
 
         let initial_gap = initial_summary["max_seam_gap_m"].as_f64().unwrap();
-        let step_json = session.step(10).unwrap();
+        let step_json = session.step(10.0).unwrap();
         let step: Value = serde_json::from_str(&step_json).unwrap();
         assert_eq!(step["total_steps"].as_u64().unwrap(), 10);
         assert!(step["sim_time_s"].as_f64().unwrap() > 0.0);
@@ -789,6 +1092,8 @@ mod tests {
         assert_eq!(validated["ok"], Value::Bool(true));
 
         let check: Value = serde_json::from_str(&session.check_garment_json()).unwrap();
-        assert!(check.is_object());
+        assert!(check["inside_body"].is_array());
+        assert_eq!(check["pressure_measured"], true);
+        assert!(check.get("comfort_error").is_none());
     }
 }
