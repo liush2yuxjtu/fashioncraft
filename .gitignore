@@ -8,3 +8,4 @@ __pycache__/
 wasm/target/
 web/pkg/
 web/pkg-node/
+web/pkg-bundler/

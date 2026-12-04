@@ -60,11 +60,11 @@ case "$TARGET" in
 esac
 
 if [[ -z "$OUT_DIR" ]]; then
-  if [[ "$TARGET" == "nodejs" ]]; then
-    OUT_DIR="$ROOT_DIR/web/pkg-node"
-  else
-    OUT_DIR="$ROOT_DIR/web/pkg"
-  fi
+  case "$TARGET" in
+    web) OUT_DIR="$ROOT_DIR/web/pkg" ;;
+    nodejs) OUT_DIR="$ROOT_DIR/web/pkg-node" ;;
+    bundler) OUT_DIR="$ROOT_DIR/web/pkg-bundler" ;;
+  esac
 fi
 
 # Ensure ~/.local/bin and ~/.cargo/bin are searched for wasm-bindgen.
@@ -84,20 +84,36 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
   exit 1
 fi
 
-CARGO_FLAGS=(--manifest-path "$ROOT_DIR/wasm/Cargo.toml" --locked --target wasm32-unknown-unknown)
-PROFILE_DIR="debug"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Python 3 is required to read Cargo artifact paths." >&2
+  exit 1
+fi
+
+CARGO_FLAGS=(--manifest-path "$ROOT_DIR/wasm/Cargo.toml" --locked --lib --target wasm32-unknown-unknown -j 2)
 if [[ "$PROFILE" == "release" ]]; then
   CARGO_FLAGS+=(--release)
-  PROFILE_DIR="release"
 elif [[ "$PROFILE" != "dev" ]]; then
   echo "Unsupported --profile '$PROFILE' (expected: release or dev)" >&2
   exit 2
 fi
 
 echo "==> Building fashioncraft-wasm ($PROFILE, wasm32-unknown-unknown)"
-cargo build "${CARGO_FLAGS[@]}"
+WASM_IN="$(cargo build "${CARGO_FLAGS[@]}" --message-format=json-render-diagnostics | python3 -c '
+import json
+import os
+import sys
 
-WASM_IN="$ROOT_DIR/wasm/target/wasm32-unknown-unknown/$PROFILE_DIR/fashioncraft_wasm.wasm"
+paths = set()
+for line in sys.stdin:
+    msg = json.loads(line)
+    target = msg.get("target", {})
+    if msg["reason"] == "compiler-artifact" and target.get("name") == "fashioncraft_wasm":
+        paths.update(p for p in msg["filenames"] if p.endswith(".wasm"))
+if len(paths) != 1 or not all(os.path.isfile(p) for p in paths):
+    sys.exit("Cargo did not report one fashioncraft-wasm artifact")
+print(paths.pop())
+')"
+echo "==> Binding Cargo artifact: $WASM_IN"
 mkdir -p "$OUT_DIR"
 
 echo "==> Generating JS/TS bindings ($TARGET -> $OUT_DIR)"

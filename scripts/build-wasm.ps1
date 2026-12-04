@@ -11,11 +11,12 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 
 if (-not $OutDir) {
-    if ($Target -eq "nodejs") {
-        $OutDir = Join-Path $RootDir "web\pkg-node"
-    } else {
-        $OutDir = Join-Path $RootDir "web\pkg"
+    $Package = switch ($Target) {
+        "web" { "pkg" }
+        "nodejs" { "pkg-node" }
+        "bundler" { "pkg-bundler" }
     }
+    $OutDir = Join-Path $RootDir "web/$Package"
 }
 
 if (Get-Command rustup -ErrorAction SilentlyContinue) {
@@ -32,20 +33,33 @@ if (-not (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
 $CargoArgs = @(
     "build",
     "--manifest-path", (Join-Path $RootDir "wasm\Cargo.toml"),
-    "--locked",
-    "--target", "wasm32-unknown-unknown"
+    "--locked", "--lib",
+    "--target", "wasm32-unknown-unknown",
+    "-j", "2",
+    "--message-format=json-render-diagnostics"
 )
-$ProfileDir = "debug"
 if ($Profile -eq "release") {
     $CargoArgs += "--release"
-    $ProfileDir = "release"
 }
 
 Write-Host "==> Building fashioncraft-wasm ($Profile, wasm32-unknown-unknown)"
-& cargo @CargoArgs
+$Messages = & cargo @CargoArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$WasmIn = Join-Path $RootDir "wasm\target\wasm32-unknown-unknown\$ProfileDir\fashioncraft_wasm.wasm"
+$Artifacts = @(
+    foreach ($Line in $Messages) {
+        $Message = $Line | ConvertFrom-Json
+        if ($Message.reason -eq "compiler-artifact" -and $Message.target.name -eq "fashioncraft_wasm") {
+            $Message.filenames | Where-Object { $_.EndsWith(".wasm") }
+        }
+    }
+)
+$Artifacts = @($Artifacts | Sort-Object -Unique)
+if ($Artifacts.Count -ne 1 -or -not (Test-Path -LiteralPath $Artifacts[0] -PathType Leaf)) {
+    throw "Cargo did not report one fashioncraft-wasm artifact."
+}
+$WasmIn = $Artifacts[0]
+Write-Host "==> Binding Cargo artifact: $WasmIn"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Write-Host "==> Generating JS/TS bindings ($Target -> $OutDir)"

@@ -38,6 +38,7 @@ JavaScript/TypeScript bindings (`wasm/`) and an offline-ready WebGL2 browser stu
   ```sh
   cargo install wasm-bindgen-cli --version 0.2.130 --locked
   ```
+- Python 3 for the shell build script and the local static server.
 - Optional: `wasm-opt` (from Binaryen) is invoked automatically on release builds if present in
   `PATH`.
 
@@ -57,13 +58,15 @@ Windows (PowerShell):
 python -m http.server 8080 -d web
 ```
 
-Then open `http://localhost:8080` in any WebGL2-capable browser.
+Then open `http://localhost:8080` in a WebGL2-capable browser. At runtime the studio loads
+only local assets from the static site. Keep [the FreeSewing and runtime dependency notices](../web/vendor/THIRD_PARTY_LICENSES.txt)
+with the distribution.
 
 Build script options:
 
 - `--target web|nodejs|bundler` (default `web`)
 - `--profile release|dev` (default `release`; `dev` builds faster for local iteration)
-- `--out-dir <DIR>` (defaults to `web/pkg` for `web`/`bundler` and `web/pkg-node` for `nodejs`)
+- `--out-dir <DIR>` (defaults to `web/pkg` for `web`, `web/pkg-node` for `nodejs`, and `web/pkg-bundler` for `bundler`)
 - `--no-opt` (skip `wasm-opt` even if installed)
 
 ## Node.js usage and end-to-end smoke test
@@ -76,7 +79,11 @@ node web/smoke-node.mjs
 `web/smoke-node.mjs` loads the generated `.wasm` binary in Node.js, compiles a jersey T-shirt
 `GarmentSpec` onto the embedded MakeHuman mannequin, runs 8 CPU VBD+OGC steps, verifies seam gap
 convergence and mesh buffers, and checks SVG, OBJ, binary glTF 2.0 (`.glb`) and DXF-AAMA
-roundtrip export/import.
+roundtrip export/import. It also checks the measured mannequin snapshot, sleeve sewing, active
+grade exports, Pause and Reset, and scene replacement across the worker boundary.
+
+Run `node web/smoke-node.mjs --matrix` for the larger initialization grid. It covers all three
+designs at six gender values, six heights from 152 to 192 cm, and five weight values.
 
 ## JavaScript / TypeScript API
 
@@ -89,10 +96,15 @@ The generated `fashioncraft_wasm.d.ts` exports:
 - `listPresetsJson(): string` — built-in garment spec presets
 - `validateTemplateJson(templateJson: string): string`
 - `compileSpecToTemplateJson(specJson: string, bodyJson?: string): string`
+- `measureBody(bodyJson?: string): string` — JSON body dimensions in cm and arrangement
+  landmarks in metres (Y up). With `mode: "none"`, it measures the same reference mannequin
+  for drafting while the session omits its avatar.
 - `templateToSvg(templateJson: string): string`
 - `templateToPrintSvg(templateJson: string): string`
 - `templateToDxf(templateJson: string): string`
 - `importDxfToTemplateJson(dxfText: string): string`
+- `importDxfWithReportJson(dxfText: string): string` — JSON with `template`,
+  `issues` and `notice`.
 
 ### Interactive `DrapeSession`
 
@@ -137,6 +149,22 @@ Additional `DrapeSession` methods:
 - `templateJson()`, `printPatternSvg()`, `exportDxf()`, `exportObj()`
 - `summaryJson()`, `checkGarmentJson()`, `comfortJson()`
 
+`step(count)` accepts integers from 0 to 240. A zero count reports the current state. The
+option JSON accepts the documented fields in `BodyOptions` and `SimOptions`.
+The worker takes a measured snapshot of the selected body before drafting a FreeSewing
+pattern. Reset restores the verified initial state after OGC preflight.
+
+The active grade drives simulation, SVG and DXF. Editable JSON retains the base pieces
+and grade rules. DXF import returns 2D pieces and records unsupported DXF entities in its
+import report. Add sewing relationships in an editor before draping the imported pieces.
+
+Aaron exports omit arm and neck bindings. Sven exports omit cuffs and the waistband.
+The studio labels both as partial drape drafts and records the omissions in SVG and DXF.
+GLB export uses the fabric colors when texture files are unavailable. `summaryJson()` reports
+their IDs in `glb_omitted_assets`. The browser displays those IDs after GLB export.
+The fit check includes static pressure for simulated scenes with an avatar and reports
+evaluation failures in `comfort_error`.
+
 ## Units, invariants and current limitations
 
 - **Units**: SI throughout (`m`, `kg`, `s`, `N`, `Pa`), matching `docs/architecture.md`.
@@ -148,21 +176,28 @@ Additional `DrapeSession` methods:
   without external fetches. Serving with gzip/brotli reduces transfer size substantially.
 - **Desktop studio UI**: The `eframe`/`wgpu` desktop application (`feature = "desktop"`) remains
   native-only; `wasm/` targets headless and custom web UI integrations.
+- **Host utilities**: Assistant turns, Python scripts, and loopback agent token issuance require
+  a native host.
 
 ## Verification commands
 
 ```sh
-cargo check --locked --no-default-features --lib --target wasm32-unknown-unknown
+cargo fmt --all -- --check
+cargo check --locked --no-default-features --lib --target wasm32-unknown-unknown -j 2
 cargo fmt --manifest-path wasm/Cargo.toml --all -- --check
-cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
-cargo test --manifest-path wasm/Cargo.toml --locked
+cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown -j 2 -- -D warnings
+cargo test --locked --no-default-features --lib -j 2 -- --test-threads=2
+cargo test --manifest-path wasm/Cargo.toml --locked -j 2 -- --test-threads=2
 ./scripts/build-wasm.sh --target nodejs
+./scripts/build-wasm.sh --target web
 node web/smoke-node.mjs
+node web/smoke-node.mjs --matrix
 ```
 
 ## GitHub Actions CI template
 
-Add the following workflow as `.github/workflows/wasm.yml` to verify `wasm32-unknown-unknown` builds and the Node.js end-to-end smoke test on pull requests:
+The [WebAssembly workflow](../.github/workflows/wasm.yml) builds the browser and Node packages.
+Its PR gate runs the smoke suite and the larger measured mannequin grid.
 
 ```yaml
 name: WebAssembly
@@ -182,6 +217,7 @@ permissions:
 jobs:
   wasm:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     env:
       RAYON_NUM_THREADS: 2
       WASM_BINDGEN_VERSION: 0.2.130
@@ -214,15 +250,23 @@ jobs:
       - name: Check core library for wasm32-unknown-unknown
         if: steps.scope.outputs.mode != 'metadata'
         run: cargo check --locked --no-default-features --lib --target wasm32-unknown-unknown -j 2
-      - name: Check wasm crate formatting
+      - name: Check formatting
         if: steps.scope.outputs.mode != 'metadata'
-        run: cargo fmt --manifest-path wasm/Cargo.toml --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path wasm/Cargo.toml --all -- --check
       - name: Lint wasm crate for wasm32-unknown-unknown
         if: steps.scope.outputs.mode != 'metadata'
         run: cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown -j 2 -- -D warnings
       - name: Run wasm crate native unit tests
         if: steps.scope.outputs.mode != 'metadata'
         run: cargo test --manifest-path wasm/Cargo.toml --locked -j 2 -- --test-threads=2
+      - name: Rebuild the vendored FreeSewing bundle
+        if: steps.scope.outputs.mode != 'metadata'
+        run: |
+          npm ci --prefix web/vendor/freesewing
+          npm run build --prefix web/vendor/freesewing
+          git diff --exit-code -- web/vendor/freesewing.bundle.mjs
       - name: Install wasm-bindgen CLI
         if: steps.scope.outputs.mode != 'metadata'
         run: |
@@ -231,9 +275,13 @@ jobs:
             | tar -xz --strip-components=1 -C "$HOME/.local/bin" --wildcards "*/wasm-bindgen"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/wasm-bindgen" --version
-      - name: Build Node.js WASM package and run end-to-end smoke test
+      - name: Build both WASM packages and run the studio smoke test
         if: steps.scope.outputs.mode != 'metadata'
         run: |
           ./scripts/build-wasm.sh --target nodejs --no-opt
+          ./scripts/build-wasm.sh --target web --no-opt
           node web/smoke-node.mjs
+      - name: Check measured mannequin initialization
+        if: steps.scope.outputs.mode != 'metadata'
+        run: node web/smoke-node.mjs --matrix
 ```
