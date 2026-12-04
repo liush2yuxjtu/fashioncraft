@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { draftFreeSewingToFashionCraft } from "./freesewing-bridge.js";
 
 const require = createRequire(import.meta.url);
 const pkgDir = resolve(process.argv[2] || "web/pkg-node");
@@ -62,6 +63,25 @@ const checkReport = JSON.parse(session.checkGarmentJson());
 assert.ok(checkReport && typeof checkReport === "object", "checkGarmentJson() should return object");
 
 session.free();
+
+// Also verify FreeSewing Teagan -> FashionCraft GarmentTemplate v2 -> 3D VBD+OGC drape.
+const fsDraft = draftFreeSewingToFashionCraft({
+  designId: "teagan",
+  bodyCm: { height_cm: 168, bust_cm: 88, waist_cm: 70, hip_cm: 94, arm_cm: 56 },
+});
+const fsSession = fc.DrapeSession.fromTemplate(
+  JSON.stringify(fsDraft.template),
+  JSON.stringify({ mode: "mannequin", gender: 0, height_cm: 168, weight: 0.5 }),
+  JSON.stringify({ iterations: 12 })
+);
+const fsStep = JSON.parse(fsSession.step(12));
+assert.ok(
+  fsStep.max_seam_gap_m < 0.01,
+  `expected FreeSewing Teagan seam gap < 10 mm after 12 steps, got ${(fsStep.max_seam_gap_m * 1000).toFixed(2)} mm`
+);
+const fsCheck = JSON.parse(fsSession.checkGarmentJson());
+assert.equal(fsCheck.inside_body?.length ?? 0, 0, "FreeSewing Teagan should have 0 inside-body intersections");
+fsSession.free();
 
 console.log(
   JSON.stringify(

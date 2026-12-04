@@ -19,9 +19,14 @@ JavaScript/TypeScript bindings (`wasm/`) and an offline-ready WebGL2 browser stu
      timestamps reflect real wall-clock time.
    - Separates pure-Rust session logic (`wasm/src/session.rs`) from thin `wasm-bindgen` glue
      (`wasm/src/lib.rs`) so core behavior is testable both natively (`cargo test`) and in Node.js.
-3. **Browser Studio (`web/`)**:
-   - Zero-bundler, zero-CDN WebGL2 viewport + 2D SVG pattern pane (`web/index.html`, `web/app.js`,
-     `web/style.css`).
+3. **Browser Atelier (`web/`)**:
+   - Dedicated Web Worker (`web/sim-worker.js`) runs CPU VBD+OGC steps off the UI thread and
+     streams typed-array vertex/normal buffers via Transferables so camera orbit and controls stay
+     responsive at 60 FPS.
+   - Integrates **FreeSewing.js** (`@freesewing/teagan`, `@freesewing/aaron`, `@freesewing/sven`,
+     MIT, pre-bundled offline in `web/vendor/freesewing.bundle.mjs`) via `web/freesewing-bridge.js`,
+     preserving exact cubic Bézier seamlines into FashionCraft `GarmentTemplate` v2 for 3D sewing
+     and draping alongside FashionCraft `GarmentSpec` presets and `.json`/`.dxf` imports.
 
 ## Prerequisites
 
