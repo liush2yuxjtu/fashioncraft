@@ -205,7 +205,7 @@ body {
 }
 
 .atelier[data-layout="stage3d"] {
-  grid-template-columns: 320px 1fr 0px;
+  grid-template-columns: 320px minmax(0, 1fr);
 }
 
 .atelier[data-layout="stage3d"] .stage-2d {
@@ -213,7 +213,7 @@ body {
 }
 
 .atelier[data-layout="pattern2d"] {
-  grid-template-columns: 320px 0px 1fr;
+  grid-template-columns: 320px minmax(0, 1fr);
 }
 
 .atelier[data-layout="pattern2d"] .stage-3d {
@@ -601,18 +601,27 @@ input[type="range"] {
   transition: width 200ms var(--ease);
 }
 
-.error-banner {
-  position: absolute;
-  top: 60px;
-  left: 14px;
-  right: 14px;
-  padding: 12px 14px;
-  background: var(--danger-bg);
-  color: var(--danger-ink);
-  border: 1px solid var(--danger-border);
-  border-radius: 7px;
+.error-banner,
+.notice-banner {
+  flex-shrink: 0;
+  max-height: 25vh;
+  overflow: auto;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--hairline);
   font-size: var(--text-sm);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.error-banner {
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  border-color: var(--danger-border);
+}
+
+.notice-banner {
+  background: var(--surface-tint);
+  color: var(--ink);
 }
 
 /* --- 2D Technical Pattern Drafting Table --- */
@@ -689,6 +698,12 @@ input[type="range"] {
   .atelier[data-layout="pattern2d"] {
     grid-template-columns: 1fr;
     grid-template-rows: 420px 380px auto;
+  }
+  .atelier[data-layout="stage3d"] {
+    grid-template-rows: 420px auto;
+  }
+  .atelier[data-layout="pattern2d"] {
+    grid-template-rows: 380px auto;
   }
   .stage-3d {
     order: 1;

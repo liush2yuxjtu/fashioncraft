@@ -4,6 +4,7 @@
 import { Aaron, Sven, Teagan } from "./vendor/freesewing.bundle.mjs";
 
 const MM_TO_M = 0.001;
+export const FREESEWING_DRAPE_STEPS = 12;
 
 // Approximate physical fabric presets matching FashionCraft's SI material units.
 export const FABRIC_LIBRARY = {
@@ -79,6 +80,7 @@ export const FREESEWING_DESIGNS = [
     author: "FreeSewing (MIT)",
     description:
       "Athletic A-shirt with deeply scooped armholes and neckline. Two symmetrical panels that sew and drape rapidly.",
+    omittedPieces: ["arm bindings", "neck binding"],
     defaultFabric: "rib_knit",
     defaultColor: [188, 62, 46],
     options: [
@@ -94,39 +96,44 @@ export const FREESEWING_DESIGNS = [
     author: "FreeSewing (MIT)",
     description:
       "Classic long-sleeve crewneck sweatshirt in heavy French terry with generous torso ease and full set-in sleeves.",
+    omittedPieces: ["cuffs", "waistband"],
     defaultFabric: "french_terry",
     defaultColor: [44, 68, 58],
     options: [
       { key: "chestEase", label: "Chest ease", min: 0.06, max: 0.25, step: 0.01, default: 0.12, fmt: (v) => `${Math.round(v * 100)}%` },
-      { key: "sleeveEase", label: "Sleeve ease", min: 0.06, max: 0.25, step: 0.01, default: 0.12, fmt: (v) => `${Math.round(v * 100)}%` },
+      { key: "bicepsEase", label: "Biceps ease", min: 0.06, max: 0.25, step: 0.01, default: 0.12, fmt: (v) => `${Math.round(v * 100)}%` },
       { key: "lengthBonus", label: "Length bonus", min: -0.05, max: 0.15, step: 0.01, default: 0.0, fmt: (v) => `${Math.round(v * 100)}%` },
     ],
   },
 ];
 
-// Derive complete FreeSewing millimetre measurements from MakeHuman body summary.
-export function makeFreeSewingMeasurements(bodyCm) {
-  const height = (bodyCm?.height_cm || 168) * 10;
-  const chest = (bodyCm?.bust_cm || 90) * 10;
-  const waist = (bodyCm?.waist_cm || 72) * 10;
-  const hips = (bodyCm?.hip_cm || 96) * 10;
-  const arm = (bodyCm?.arm_cm || 56) * 10;
-  const scale = height / 1680;
+export function partialDraftNotice(design) {
+  return design.omittedPieces
+    ? `Partial drape draft. Omitted pieces: ${design.omittedPieces.join(", ")}.`
+    : "";
+}
+
+// FreeSewing consumes millimetres. Shoulder width includes the surface beyond the joints.
+export function makeFreeSewingMeasurements(body) {
+  if (!body?.landmarks_m) throw new Error("Measure the mannequin before drafting a FreeSewing pattern.");
+  const l = body.landmarks_m;
+  const hpsToWaist = (l.shoulder_y - l.waist_y) * 1000;
+  const shoulderWidth = 2 * l.shoulder_x * 1000 + body.upper_arm_cm * 10 / (2 * Math.PI);
   return {
-    biceps: Math.max(240, Math.round(chest * 0.315)),
-    chest: Math.round(chest),
-    hips: Math.round(hips),
-    waist: Math.round(waist),
-    hpsToWaistBack: Math.round(405 * scale),
-    hpsToWaistFront: Math.round(415 * scale),
-    neck: Math.max(320, Math.round(chest * 0.395)),
+    biceps: body.upper_arm_cm * 10,
+    chest: body.bust_cm * 10,
+    hips: body.hip_cm * 10,
+    waist: body.waist_cm * 10,
+    hpsToWaistBack: hpsToWaist,
+    hpsToWaistFront: hpsToWaist + 10,
+    neck: body.neck_cm * 10,
     shoulderSlope: 13,
-    shoulderToShoulder: Math.round(385 * scale),
-    waistToHips: Math.round(205 * scale),
-    waistToArmpit: Math.round(195 * scale),
-    waistToFloor: Math.round(1010 * scale),
-    shoulderToWrist: Math.round(arm),
-    wrist: Math.round(158 * scale),
+    shoulderToShoulder: shoulderWidth,
+    waistToHips: (l.waist_y - l.hip_y) * 1000,
+    waistToArmpit: (l.underarm_y - l.waist_y) * 1000,
+    waistToFloor: (l.waist_y - l.floor_y) * 1000,
+    shoulderToWrist: body.arm_cm * 10,
+    wrist: body.wrist_cm * 10,
   };
 }
 
@@ -223,7 +230,8 @@ function buildPolygonFromSegments(rawSegs, targetEdgeM = 0.028) {
 
   // FashionCraft panels wind clockwise in (u, v) with +v down (signedArea > 0).
   const verts = segs.map((s) => s.from);
-  if (signedArea(verts) < 0) {
+  const reversed = signedArea(verts) < 0;
+  if (reversed) {
     segs = segs
       .slice()
       .reverse()
@@ -262,7 +270,7 @@ function buildPolygonFromSegments(rawSegs, targetEdgeM = 0.028) {
       curves,
     },
     originMm: [minX, minY],
-    sizeMm: [maxX - minX, maxY - minY],
+    reversed,
   };
 }
 
@@ -303,103 +311,168 @@ function reverseSeg(s, name) {
   };
 }
 
-function buildBodiceRightHalf(segs, kind) {
-  // Drop the fold segment (both endpoints near x = 0).
-  const nonFold = segs.filter((s) => Math.abs(s.from[0]) > 0.5 || Math.abs(s.to[0]) > 0.5);
-
-  if (kind === "aaron") {
-    // aaron nonFold order: hem(0->241), side(241->227), armhole(227->133), shoulder(133->98), neck(98->0)
-    // Reverse so we run neck -> shoulder -> armhole -> side -> hem.
-    const [hem, side, armhole, shoulder, neck] = nonFold;
-    return [
-      reverseSeg(neck, "neck"),
-      reverseSeg(shoulder, "shoulder"),
-      reverseSeg(armhole, "armhole"),
-      reverseSeg(side, "side"),
-      reverseSeg(hem, "hem"),
-    ];
-  }
-
-  if (kind === "teagan") {
-    // teagan nonFold order: hem(0->277), side(277->246), armLo(246->209), armHi(209->195), shoulder(195->110), neck(110->0)
-    // Split armHi into armMid + armTop so every sleeve-cap Bezier pairs 1-to-1 with an armhole Bezier.
-    const [hem, side, armLo, armHi, shoulder, neck] = nonFold;
-    const armHiRev = reverseSeg(armHi, "armHi"); // shoulder(195,28) -> pitch(209,201)
-    const [armTop, armMid] = splitCubic(armHiRev.from, armHiRev.cp1, armHiRev.cp2, armHiRev.to, 0.35);
-    return [
-      reverseSeg(neck, "neck"),
-      reverseSeg(shoulder, "shoulder"),
-      { name: "arm-top", from: armTop.from, cp1: armTop.cp1, cp2: armTop.cp2, to: armTop.to },
-      { name: "arm-mid", from: armMid.from, cp1: armMid.cp1, cp2: armMid.cp2, to: armMid.to },
-      reverseSeg(armLo, "arm-lo"),
-      reverseSeg(side, "side"),
-      reverseSeg(hem, "hem"),
-    ];
-  }
-
-  // sven nonFold order: hem, side, armLo, armMid, armTop, shoulder, neck
-  const [hem, side, armLo, armMid, armTop, shoulder, neck] = nonFold;
+function buildBodiceRightHalf(segs) {
+  // The FreeSewing half runs from the centre hem to the centre neck. The curves
+  // between side and shoulder are the entire armscye, from underarm to shoulder.
+  const [hem, side, ...outline] = segs.filter((s) => Math.abs(s.from[0]) > 0.5 || Math.abs(s.to[0]) > 0.5);
+  const neck = outline.pop();
+  const shoulder = outline.pop();
   return [
     reverseSeg(neck, "neck"),
     reverseSeg(shoulder, "shoulder"),
-    reverseSeg(armTop, "arm-top"),
-    reverseSeg(armMid, "arm-mid"),
-    reverseSeg(armLo, "arm-lo"),
+    ...outline.reverse().map((s, i) => reverseSeg(s, `arm-${i + 1}`)),
     reverseSeg(side, "side"),
     reverseSeg(hem, "hem"),
   ];
 }
 
-function buildSleeveFromPart(segs, kind, mirrored, targetEdgeM) {
-  // Normalize sleeve ops so order is:
-  // underarmA -> cap-back-lo -> cap-back-mid -> cap-back-top -> cap-front-top -> cap-front-mid -> cap-front-lo -> underarmB -> cuff
-  let cuff, underA, cap0, cap1, cap2, cap3, cap4, underB;
-  if (kind === "teagan") {
-    // [cuff(-166->166), underA(166,50->166,0), cap0(166->125), cap1(125->53), cap2(53->-55), cap3(-55->-131), cap4(-131->-166), underB(-166,0->-166,50)]
-    [cuff, underA, cap0, cap1, cap2, cap3, cap4, underB] = segs;
-  } else {
-    // sven: [underA(96->182), cap0, cap1, cap2, cap3, cap4, underB(-182->-96), cuff(-96->96)]
-    [underA, cap0, cap1, cap2, cap3, cap4, underB, cuff] = segs;
-  }
-
-  const [cap2a, cap2b] = splitCubic(cap2.from, cap2.cp1, cap2.cp2, cap2.to, 0.5);
-  let ordered = [
-    { name: "underarm-a", ...underA },
-    { name: "cap-a-lo", ...cap0 },
-    { name: "cap-a-mid", ...cap1 },
-    { name: "cap-a-top", ...cap2a },
-    { name: "cap-b-top", ...cap2b },
-    { name: "cap-b-mid", ...cap3 },
-    { name: "cap-b-lo", ...cap4 },
-    { name: "underarm-b", ...underB },
-    { name: "cuff", ...cuff },
-  ];
-
-  if (mirrored) {
-    ordered = ordered
-      .slice()
-      .reverse()
-      .map((s) => ({
-        name: s.name,
-        from: mirrorX(s.to),
-        to: mirrorX(s.from),
-        cp1: s.cp2 ? mirrorX(s.cp2) : null,
-        cp2: s.cp1 ? mirrorX(s.cp1) : null,
-      }));
-  }
-
-  return buildPolygonFromSegments(ordered, targetEdgeM);
+function segmentLength(s) {
+  if (!s.cp1) return dist(s.from, s.to);
+  // Use the control polygon to bound the error, including nearly straight curves.
+  const chord = dist(s.from, s.to);
+  const control = dist(s.from, s.cp1) + dist(s.cp1, s.cp2) + dist(s.cp2, s.to);
+  if (control - chord < 0.005) return (control + chord) / 2;
+  return splitCubic(s.from, s.cp1, s.cp2, s.to).reduce((length, half) => length + segmentLength(half), 0);
 }
 
-function makeSeam(id, panelA, edgeA, panelB, edgeB, reverseB, stiffness = 120000, allowEase = false) {
+function sleeveOutline(segs, kind, frontShare) {
+  // Both paths start with different straight edges. The cap itself always runs
+  // from the front biceps endpoint through the shoulder to the back biceps endpoint.
+  const cap = segs.slice();
+  const cuff = kind === "teagan" ? cap.shift() : cap.pop();
+  const underFront = cap.shift();
+  const underBack = cap.pop();
+  const lengths = cap.map(segmentLength);
+  let remaining = lengths.reduce((a, b) => a + b, 0) * frontShare;
+  const front = [];
+  while (remaining - lengths[0] >= 0) {
+    remaining -= lengths.shift();
+    front.push(cap.shift());
+  }
+  const segment = cap.shift();
+  const split = (t) => splitCubic(segment.from, segment.cp1, segment.cp2, segment.to, t);
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (segmentLength(split(mid)[0]) < remaining) lo = mid;
+    else hi = mid;
+  }
+  let shoulder = segment.from;
+  // Avoid tiny edges when the balanced shoulder coincides with a FreeSewing cubic joint.
+  if (remaining < 0.25) cap.unshift(segment);
+  else if (lengths[0] - remaining < 0.25) {
+    front.push(segment);
+    shoulder = segment.to;
+  } else {
+    const [a, b] = split((lo + hi) / 2);
+    front.push(a);
+    cap.unshift(b);
+    shoulder = a.to;
+  }
+  return {
+    shoulder,
+    front: front.map((s, i) => ({ ...s, name: `cap-front-${i + 1}` })),
+    back: cap.map((s, i) => ({ ...s, name: `cap-back-${i + 1}` })),
+    underFront: { ...underFront, name: "underarm-front" },
+    underBack: { ...underBack, name: "underarm-back" },
+    cuff: { ...cuff, name: "cuff" },
+  };
+}
+
+function buildSleeve(outline, mirrored, targetEdgeM) {
+  const { underFront, front, back, underBack, cuff } = outline;
+  let edges = [underFront, ...front, ...back, underBack, cuff];
+  if (mirrored) {
+    edges = edges.slice().reverse().map((s) => ({
+      name: s.name,
+      from: mirrorX(s.to),
+      to: mirrorX(s.from),
+      cp1: s.cp2 ? mirrorX(s.cp2) : null,
+      cp2: s.cp1 ? mirrorX(s.cp1) : null,
+    }));
+  }
+  return buildPolygonFromSegments(edges, targetEdgeM);
+}
+
+function boundary(panel, edge, reversed = false) {
+  return { panel, side: "top", edge, range: [0, 1], reversed };
+}
+
+function makeSeam(id, a, b, { reverseB = false, stiffness = 120000, allowEase = false } = {}) {
   return {
     id,
-    a: { panel: panelA, side: "top", edge: edgeA, range: [0, 1] },
-    b: { panel: panelB, side: "top", edge: edgeB, range: [0, 1] },
+    a: a[0], a_tail: a.slice(1),
+    b: b[0], b_tail: b.slice(1),
     reverse_b: reverseB,
     notches: [],
     stiffness,
     allow_ease: allowEase,
+  };
+}
+
+function bodicePlacement(built, landmarks, front) {
+  const axisX = -built.originMm[0] * MM_TO_M;
+  const midZ = (landmarks.torso_front_z + landmarks.torso_back_z) / 2;
+  const side = front ? 1 : -1;
+  const halfWidth = landmarks.shoulder_x + 0.055;
+  const halfPiece = built.pattern.width / 2 + 0.003;
+  let depth = (landmarks.torso_front_z - landmarks.torso_back_z) / 2 + 0.025;
+  // Ramanujan's ellipse perimeter, divided into quarters. Leave a gap at both sides.
+  const quarter = (a, b) => {
+    const h = ((a - b) / (a + b)) ** 2;
+    return Math.PI * (a + b) / 4 * (1 + 3 * h / (10 + Math.sqrt(4 - 3 * h)));
+  };
+  while (quarter(halfWidth, depth) < halfPiece) depth += 0.004;
+  // The arm roots extend behind the torso. Offset the back further and lean
+  // both panels away below the shoulders so the side seams can pass the arms.
+  const offset = front ? 0.028 : 0.042;
+  return {
+    placement: {
+      translation: [-axisX, landmarks.shoulder_y - built.originMm[1] * MM_TO_M, midZ + side * (depth + offset)],
+      rotation_degrees: [-9 * side, 0, 0],
+    },
+    wrap: { axis_x_m: axisX, radius_m: side * depth, half_width_m: halfWidth, max_angle_degrees: 90 },
+  };
+}
+
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+function sleevePlacement(built, outline, body, mirrored) {
+  const l = body.landmarks_m;
+  const arm = mirrored ? l.negative_x_arm : l.positive_x_arm;
+  const [dx, dy, dz] = arm.axis;
+  const acrossLength = Math.hypot(dx, dy);
+  const sign = mirrored ? -1 : 1;
+  // Local +u faces the front on the +x arm and the back on the mirrored arm.
+  const x = [-dx * dz * sign / acrossLength, -dy * dz * sign / acrossLength, acrossLength * sign];
+  const y = [-dx, -dy, -dz];
+  const z = cross(x, y);
+  const degrees = 180 / Math.PI;
+  // Placement uses Rx * Ry * Rz. The columns here are its local axes in world space.
+  const rotation = [Math.atan2(-z[1], z[2]), Math.asin(z[0]), Math.atan2(-y[0], x[0])].map((a) => a * degrees);
+
+  const cuffV = (outline.cuff.from[1] - built.originMm[1]) * MM_TO_M;
+  const bicepsV = (outline.underFront.to[1] - built.originMm[1]) * MM_TO_M;
+  const bicepsWidth = dist(outline.underFront.to, outline.underBack.from) * MM_TO_M;
+  const cuffWidth = dist(outline.cuff.from, outline.cuff.to) * MM_TO_M;
+  const arc = 4.45; // Radians. The sleeve edges start below the sides of the arm.
+  const bicepsRadius = Math.max(bicepsWidth / arc, body.upper_arm_cm * 0.01 / (2 * Math.PI) + 0.005);
+  const cuffRadius = Math.max(cuffWidth / arc, body.wrist_cm * 0.01 / (2 * Math.PI) + 0.003);
+  const taper = Math.max(0, bicepsRadius - cuffRadius) / (cuffV - bicepsV);
+  const radius = bicepsRadius + taper * bicepsV;
+  const axisX = -built.originMm[0] * MM_TO_M;
+  const shoulderV = (outline.shoulder[1] - built.originMm[1]) * MM_TO_M;
+  // Start the sleeve cap just out from the shoulder joint and above the arm axis.
+  const axisOffset = 0.024 - shoulderV;
+  const lift = 0.02;
+  return {
+    placement: {
+      translation: arm.shoulder.map((v, i) => v + arm.axis[i] * axisOffset - x[i] * axisX - z[i] * (radius + lift)),
+      rotation_degrees: rotation,
+    },
+    wrap: {
+      axis_x_m: axisX, radius_m: -radius, max_angle_degrees: 178, taper_per_m: taper / radius,
+    },
   };
 }
 
@@ -483,6 +556,7 @@ function renderArchitecturalPatternSvg(template, designMeta, colorRgb) {
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalW} ${totalH}" width="${totalW}" height="${totalH}" style="font-family:'Instrument Sans',-apple-system,sans-serif">
     <title>${esc(designMeta.label)} — FreeSewing.js Pattern</title>
+    <desc>${esc(partialDraftNotice(designMeta) || designMeta.description)}</desc>
     ${piecesSvg}
   </svg>`;
 }
@@ -496,7 +570,7 @@ function renderArchitecturalPatternSvg(template, designMeta, colorRgb) {
  */
 export function draftFreeSewingToFashionCraft({
   designId = "teagan",
-  bodyCm = null,
+  bodyCm,
   options = {},
   fabricId = null,
   colorRgb = null,
@@ -524,138 +598,74 @@ export function draftFreeSewingToFashionCraft({
   const chosenFabric = FABRIC_LIBRARY[fabricId || meta.defaultFabric] || FABRIC_LIBRARY.jersey;
   const chosenColor = colorRgb || meta.defaultColor;
 
-  const heightM = (bodyCm?.height_cm || 168) * 0.01;
-  const shoulderY = heightM * 0.838; // HPS landmark on MakeHuman mannequin (~1.408m at 168cm)
-
-  const frontKey = `${meta.id}.front`;
-  const backKey = `${meta.id}.back`;
   const targetEdgeM = meta.id === "aaron" ? 0.024 : 0.028;
-
-  const frontBuilt = unfoldSymmetricBodice(
-    buildBodiceRightHalf(extractSegments(parts[frontKey].paths.seam.ops), meta.id),
-    targetEdgeM
-  );
-  const backBuilt = unfoldSymmetricBodice(
-    buildBodiceRightHalf(extractSegments(parts[backKey].paths.seam.ops), meta.id),
-    targetEdgeM
-  );
-
-  const panels = [
-    {
-      id: "bodice-front",
-      name: `${meta.id} front`,
-      pattern: frontBuilt.pattern,
-      polygon: frontBuilt.polygon,
-      fabric: chosenFabric.id,
-      grain_degrees: 90,
-      placement: {
-        translation: [-frontBuilt.pattern.width * 0.5, shoulderY, 0.28],
-        rotation_degrees: [0, 0, 0],
-      },
-      pins: [],
-    },
-    {
-      id: "bodice-back",
-      name: `${meta.id} back`,
-      pattern: backBuilt.pattern,
-      polygon: backBuilt.polygon,
-      fabric: chosenFabric.id,
-      grain_degrees: 90,
-      placement: {
-        translation: [-backBuilt.pattern.width * 0.5, shoulderY, -0.17],
-        rotation_degrees: [0, 0, 0],
-      },
-      pins: [],
-    },
-  ];
-
-  const seams = [
-    makeSeam("shoulder-right", "bodice-front", "shoulder-right", "bodice-back", "shoulder-right", false, 200000),
-    makeSeam("shoulder-left", "bodice-front", "shoulder-left", "bodice-back", "shoulder-left", false, 200000),
-    makeSeam("side-right", "bodice-front", "side-right", "bodice-back", "side-right", false, 110000),
-    makeSeam("side-left", "bodice-front", "side-left", "bodice-back", "side-left", false, 110000),
-  ];
-
+  const notice = partialDraftNotice(meta);
+  const panels = [];
   const panelWraps = {};
+  const seams = [];
 
-  if (meta.id === "teagan" || meta.id === "sven") {
-    const sleeveSegs = extractSegments(parts[`${meta.id}.sleeve`].paths.seam.ops);
-    const rightSleeve = buildSleeveFromPart(sleeveSegs, meta.id, false, targetEdgeM);
-    const leftSleeve = buildSleeveFromPart(sleeveSegs, meta.id, true, targetEdgeM);
-    const scale = heightM / 1.68;
-    const armOutX = 0.222 * scale;
-    const sleeveRightY = 1.402 * scale;
-    const sleeveLeftY = 1.378 * scale;
-    const wrapRadius = (meta.id === "sven" ? 0.092 : 0.082) * scale;
+  const addPanel = (id, label, built, arrangement) => {
+    panels.push({
+      id,
+      name: label,
+      pattern: built.pattern,
+      polygon: built.polygon,
+      fabric: chosenFabric.id,
+      grain_degrees: 90,
+      placement: arrangement.placement,
+      ...(notice ? { cutting: { notes: [notice] } } : {}),
+    });
+    panelWraps[id] = arrangement.wrap;
+  };
 
-    panels.push(
-      {
-        id: "sleeve-right",
-        name: `${meta.id} sleeve right`,
-        pattern: rightSleeve.pattern,
-        polygon: rightSleeve.polygon,
-        fabric: chosenFabric.id,
-        grain_degrees: 90,
-        placement: {
-          translation: [armOutX, sleeveRightY, 0.20 * scale],
-          rotation_degrees: [-94.2, 47.3, 90],
-        },
-        pins: [],
-      },
-      {
-        id: "sleeve-left",
-        name: `${meta.id} sleeve left`,
-        pattern: leftSleeve.pattern,
-        polygon: leftSleeve.polygon,
-        fabric: chosenFabric.id,
-        grain_degrees: 90,
-        placement: {
-          translation: [-armOutX, sleeveLeftY, -0.135 * scale],
-          rotation_degrees: [-94.2, -47.3, -90],
-        },
-        pins: [],
+  const bodice = {};
+  for (const side of ["front", "back"]) {
+    const half = buildBodiceRightHalf(extractSegments(parts[`${meta.id}.${side}`].paths.seam.ops));
+    const built = unfoldSymmetricBodice(half, targetEdgeM);
+    bodice[side] = { built, arm: half.slice(2, -2) };
+    addPanel(`bodice-${side}`, `${meta.id} ${side}`, built, bodicePlacement(built, bodyCm.landmarks_m, side === "front"));
+  }
+  for (const side of ["right", "left"]) {
+    for (const edge of ["shoulder", "side"]) {
+      const id = `${edge}-${side}`;
+      seams.push(makeSeam(id, [boundary("bodice-front", id)], [boundary("bodice-back", id)], {
+        reverseB: bodice.front.built.reversed !== bodice.back.built.reversed,
+        stiffness: edge === "shoulder" ? 320000 : 110000,
+      }));
+    }
+  }
+
+  if (meta.id !== "aaron") {
+    const armLength = (side) => bodice[side].arm.reduce((sum, s) => sum + segmentLength(s), 0);
+    const frontShare = armLength("front") / (armLength("front") + armLength("back"));
+    const outline = sleeveOutline(extractSegments(parts[`${meta.id}.sleeve`].paths.seam.ops), meta.id, frontShare);
+    for (const side of ["right", "left"]) {
+      const mirrored = side === "left";
+      const sleeveId = `sleeve-${side}`;
+      const sleeve = buildSleeve(outline, mirrored, targetEdgeM);
+      addPanel(sleeveId, `${meta.id} sleeve ${side}`, sleeve, sleevePlacement(sleeve, outline, bodyCm, mirrored));
+
+      // Both chains run shoulder to underarm. Pattern compilation subdivides the
+      // combined chains at both sides' rest arclength breakpoints, distributing ease.
+      for (const face of ["front", "back"]) {
+        const a = bodice[face].arm.map((s) =>
+          boundary(`bodice-${face}`, `${s.name}-${side}`, mirrored !== bodice[face].built.reversed));
+        const front = face === "front";
+        const cap = front ? outline.front.slice().reverse() : outline.back;
+        const b = cap.map((s) => boundary(sleeveId, s.name, front !== (mirrored !== sleeve.reversed)));
+        seams.push(makeSeam(`${sleeveId}-${face}`, a, b, { allowEase: true }));
       }
-    );
-
-    panelWraps["sleeve-right"] = {
-      axis_x_m: rightSleeve.pattern.width * 0.5,
-      radius_m: wrapRadius,
-      max_angle_degrees: 120,
-    };
-    panelWraps["sleeve-left"] = {
-      axis_x_m: leftSleeve.pattern.width * 0.5,
-      radius_m: wrapRadius,
-      max_angle_degrees: 120,
-    };
-
-    // Sew sleeve cap curves onto front & back armscyes (with ease enabled for authentic set-in cap).
-    // Right sleeve placement puts u=0..half (cap-b, running underarm->top) facing front (+Z)
-    // and u=half..w (cap-a, running top->underarm) facing back (-Z).
-    // Left sleeve placement puts u=half..w (cap-b, running top->underarm) facing front (+Z)
-    // and u=0..half (cap-a, running underarm->top) facing back (-Z).
-    seams.push(
-      makeSeam("sr-front-top", "bodice-front", "arm-top-right", "sleeve-right", "cap-b-top", true, 120000, true),
-      makeSeam("sr-front-mid", "bodice-front", "arm-mid-right", "sleeve-right", "cap-b-mid", true, 120000, true),
-      makeSeam("sr-front-lo", "bodice-front", "arm-lo-right", "sleeve-right", "cap-b-lo", true, 120000, true),
-      makeSeam("sr-back-top", "bodice-back", "arm-top-right", "sleeve-right", "cap-a-top", false, 120000, true),
-      makeSeam("sr-back-mid", "bodice-back", "arm-mid-right", "sleeve-right", "cap-a-mid", false, 120000, true),
-      makeSeam("sr-back-lo", "bodice-back", "arm-lo-right", "sleeve-right", "cap-a-lo", false, 120000, true),
-      makeSeam("sr-underarm", "sleeve-right", "underarm-a", "sleeve-right", "underarm-b", true, 120000, false),
-
-      makeSeam("sl-front-top", "bodice-front", "arm-top-left", "sleeve-left", "cap-b-top", true, 120000, true),
-      makeSeam("sl-front-mid", "bodice-front", "arm-mid-left", "sleeve-left", "cap-b-mid", true, 120000, true),
-      makeSeam("sl-front-lo", "bodice-front", "arm-lo-left", "sleeve-left", "cap-b-lo", true, 120000, true),
-      makeSeam("sl-back-top", "bodice-back", "arm-top-left", "sleeve-left", "cap-a-top", false, 120000, true),
-      makeSeam("sl-back-mid", "bodice-back", "arm-mid-left", "sleeve-left", "cap-a-mid", false, 120000, true),
-      makeSeam("sl-back-lo", "bodice-back", "arm-lo-left", "sleeve-left", "cap-a-lo", false, 120000, true),
-      makeSeam("sl-underarm", "sleeve-left", "underarm-a", "sleeve-left", "underarm-b", true, 120000, false)
-    );
+      seams.push(makeSeam(`${sleeveId}-underarm`,
+        [boundary(sleeveId, "underarm-front")],
+        [boundary(sleeveId, "underarm-back")],
+        { reverseB: true }));
+    }
   }
 
   const template = {
     format: "clothcraft-template",
     version: 2,
-    name: `FreeSewing ${meta.label}`,
+    name: `FreeSewing ${meta.label}${notice ? ` — ${notice}` : ""}`,
     fabrics: [
       {
         id: chosenFabric.id,

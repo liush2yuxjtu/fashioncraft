@@ -4,9 +4,6 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FashionCraft Atelier</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -37,6 +34,8 @@
       </select>
     </div>
   </header>
+  <div id="error-banner" class="error-banner" role="alert" hidden></div>
+  <div id="notice-banner" class="notice-banner" role="status" hidden></div>
 
   <main class="atelier" id="atelier" data-layout="split">
     <aside class="inspector" aria-label="Pattern and simulation controls">
@@ -85,10 +84,8 @@
         <div class="field-group grow">
           <div class="label-row">
             <label class="field-label" for="spec-editor">Specification JSON</label>
-            <label class="text-action">
-              Import file
-              <input id="file-import" type="file" accept=".json,.dxf" hidden />
-            </label>
+            <button id="btn-import" class="text-action" type="button" disabled>Import file</button>
+            <input id="file-import" type="file" accept=".json,.dxf" hidden />
           </div>
           <textarea id="spec-editor" class="code-input" spellcheck="false"></textarea>
           <button id="btn-apply-spec" class="btn-secondary" type="button" disabled>Draft and arrange</button>
@@ -184,7 +181,6 @@
       <div class="progress-rail" id="progress-rail" hidden>
         <div class="progress-fill" id="progress-fill"></div>
       </div>
-      <div id="error-banner" class="error-banner" hidden></div>
     </section>
 
     <section class="stage-2d" aria-label="2D technical sewing pattern">

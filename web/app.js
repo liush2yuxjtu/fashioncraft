@@ -3,8 +3,11 @@
 
 import {
   FREESEWING_DESIGNS,
+  FREESEWING_DRAPE_STEPS,
   draftFreeSewingToFashionCraft,
+  partialDraftNotice,
 } from "./freesewing-bridge.js";
+import { advanceDrape, SimClient } from "./sim-client.js";
 
 const SWATCHES = [
   { name: "Indigo Navy", rgb: [30, 56, 98] },
@@ -21,6 +24,7 @@ const ui = {
   atelier: el("atelier"),
   statusText: el("status-text"),
   errorBanner: el("error-banner"),
+  noticeBanner: el("notice-banner"),
   btnPlay: el("btn-play"),
   btnStep: el("btn-step"),
   btnReset: el("btn-reset"),
@@ -34,6 +38,7 @@ const ui = {
   fcDesc: el("fc-desc"),
   specEditor: el("spec-editor"),
   fileImport: el("file-import"),
+  btnImport: el("btn-import"),
   btnApplySpec: el("btn-apply-spec"),
   chkUseAvatar: el("chk-use-avatar"),
   rngGender: el("rng-gender"),
@@ -76,6 +81,11 @@ function clearError() {
   ui.errorBanner.hidden = true;
 }
 
+function showNotice(message) {
+  ui.noticeBanner.textContent = message;
+  ui.noticeBanner.hidden = !message;
+}
+
 function downloadBlob(data, filename, mime) {
   const blob = new Blob([data], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -84,35 +94,6 @@ function downloadBlob(data, filename, mime) {
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-// --- Async RPC client for sim-worker.js ---
-
-class SimClient {
-  constructor() {
-    this.worker = new Worker("./sim-worker.js", { type: "module" });
-    this.seq = 0;
-    this.pending = new Map();
-    this.worker.onmessage = (e) => {
-      const { id, ok, result, error } = e.data;
-      const entry = this.pending.get(id);
-      if (!entry) return;
-      this.pending.delete(id);
-      if (ok) entry.resolve(result);
-      else entry.reject(new Error(error));
-    };
-    this.worker.onerror = (err) => {
-      showError(`Simulation worker error: ${err.message || err}`);
-    };
-  }
-
-  call(type, data) {
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, type, data });
-    });
-  }
 }
 
 // --- Minimal Mat4 helpers (column-major, right-handed Y-up) ---
@@ -181,14 +162,34 @@ class DaylightViewport {
     this.avatar = null;
     this.wireframe = false;
     this.showAvatar = true;
-    this.lastClothPositions = null;
+    this.scene = null;
+    this.contextLost = false;
 
     if (!this.gl) {
       showError("WebGL2 is unavailable in this browser; 2D pattern view and exports remain available.");
       return;
     }
-    this._initShaders();
-    this._initGrid();
+    const restore = () => {
+      this.contextLost = false;
+      try {
+        this._initShaders();
+        this._initGrid();
+        if (this.scene) this._uploadScene();
+        this.render();
+      } catch (error) {
+        this.contextLost = true;
+        showError(error);
+      }
+    };
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      this.contextLost = true;
+      this.cloth = null;
+      this.avatar = null;
+      this.grid = null;
+    });
+    canvas.addEventListener("webglcontextrestored", restore);
+    restore();
     this._bindControls();
   }
 
@@ -198,21 +199,33 @@ class DaylightViewport {
     gl.shaderSource(shader, src);
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      throw new Error(gl.getShaderInfoLog(shader) || "Shader compile failed");
+      const error = new Error(gl.getShaderInfoLog(shader) || "Shader compile failed");
+      gl.deleteShader(shader);
+      throw error;
     }
     return shader;
   }
 
   _link(vsSrc, fsSrc) {
     const gl = this.gl;
-    const p = gl.createProgram();
-    gl.attachShader(p, this._compile(gl.VERTEX_SHADER, vsSrc));
-    gl.attachShader(p, this._compile(gl.FRAGMENT_SHADER, fsSrc));
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(p) || "Program link failed");
+    const vs = this._compile(gl.VERTEX_SHADER, vsSrc);
+    let fs;
+    try {
+      fs = this._compile(gl.FRAGMENT_SHADER, fsSrc);
+      const program = gl.createProgram();
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const error = new Error(gl.getProgramInfoLog(program) || "Program link failed");
+        gl.deleteProgram(program);
+        throw error;
+      }
+      return program;
+    } finally {
+      gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
     }
-    return p;
   }
 
   _initShaders() {
@@ -379,8 +392,14 @@ class DaylightViewport {
   }
 
   setScene(scene) {
-    if (!this.gl) return;
-    this.lastClothPositions = scene.clothPositions;
+    this.scene = { ...scene };
+    if (!this.gl || this.contextLost || this.gl.isContextLost()) return;
+    this._uploadScene();
+    this.render();
+  }
+
+  _uploadScene() {
+    const scene = this.scene;
     this.cloth = this._uploadMesh(
       this.cloth,
       scene.clothPositions,
@@ -395,12 +414,15 @@ class DaylightViewport {
       scene.avatarIndices,
       null
     );
-    this.render();
   }
 
   updateCloth(positions, normals) {
-    if (!this.gl || !this.cloth) return;
-    this.lastClothPositions = positions;
+    if (!this.scene || positions.length !== this.scene.clothPositions.length || normals.length !== positions.length) {
+      throw new Error("Cloth buffers do not match the active scene");
+    }
+    this.scene.clothPositions = positions;
+    this.scene.clothNormals = normals;
+    if (!this.gl || this.contextLost || this.gl.isContextLost() || !this.cloth) return;
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.cloth.posBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, positions);
@@ -410,7 +432,7 @@ class DaylightViewport {
   }
 
   frameGarment() {
-    const pos = this.lastClothPositions;
+    const pos = this.scene?.clothPositions;
     if (!pos || !pos.length) return;
     let minY = Infinity;
     let maxY = -Infinity;
@@ -470,7 +492,7 @@ class DaylightViewport {
 
   render() {
     const gl = this.gl;
-    if (!gl) return;
+    if (!gl || this.contextLost || gl.isContextLost() || !this.grid) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
@@ -537,40 +559,48 @@ class DaylightViewport {
 
 // --- Atelier State & Orchestration ---
 
-const sim = new SimClient();
 const viewport = new DaylightViewport(ui.canvas);
+const sim = new SimClient(new Worker("./sim-worker.js", { type: "module" }), (error) => {
+  stopDrape();
+  updateControls();
+  showError(`Simulation worker error: ${error.message}`);
+});
 
 const state = {
   version: "",
-  activeMode: "freesewing", // "freesewing" | "spec"
+  initialized: false,
+  scene: null,
+  loading: false,
+  resetting: false,
+  run: null,
   fsDesignId: "teagan",
   fsFabricId: "jersey",
   fsColorRgb: SWATCHES[0].rgb,
   fsOptionValues: {},
-  lastFreeSewingSvg: "",
-  lastBodyMeasurements: null,
   fcPresets: [],
-  playing: false,
-  stepping: false,
-  runGeneration: 0,
 };
 
-function setControlsEnabled(enabled) {
-  for (const c of [
-    ui.btnPlay, ui.btnStep, ui.btnReset, ui.exportSelect,
-    ui.fsDesign, ui.fsFabric, ui.fcPreset, ui.btnApplySpec,
-    ui.btnApplyBody, ui.btnCheck, ui.btnComfort, ui.btnFrame,
-  ]) {
-    c.disabled = !enabled;
-  }
+function updateControls() {
+  const ready = sim.available && state.initialized && !state.loading && !state.resetting;
+  const hasScene = ready && state.scene !== null;
+  const canDrape = hasScene && !state.scene.importReport;
+  for (const control of [
+    ui.fsDesign, ui.fsFabric, ui.fcPreset, ui.btnApplySpec, ui.btnImport,
+    ...ui.fsOptions.querySelectorAll("input"), ...ui.swatchRow.querySelectorAll("button"),
+  ]) control.disabled = !ready;
+  ui.btnApplyBody.disabled = !hasScene;
+  ui.btnPlay.disabled = !canDrape;
+  ui.btnStep.disabled = !canDrape || state.run !== null;
+  ui.btnReset.disabled = !hasScene;
+  ui.btnCheck.disabled = !hasScene;
+  ui.btnComfort.disabled = !hasScene || !state.scene.summary.avatar_vertices;
+  ui.btnFrame.disabled = !hasScene;
+  ui.exportSelect.disabled = !hasScene;
 }
 
 function currentBodyJson() {
-  if (!ui.chkUseAvatar.checked) {
-    return JSON.stringify({ mode: "none" });
-  }
   return JSON.stringify({
-    mode: "mannequin",
+    mode: ui.chkUseAvatar.checked ? "mannequin" : "none",
     gender: Number(ui.rngGender.value),
     height_cm: Number(ui.rngHeight.value),
     weight: Number(ui.rngWeight.value),
@@ -578,81 +608,60 @@ function currentBodyJson() {
 }
 
 function updateBodyMeasurementsUI(bm) {
-  if (!bm) {
-    ui.bmHeight.textContent = "--";
-    ui.bmBust.textContent = "--";
-    ui.bmWaist.textContent = "--";
-    ui.bmHip.textContent = "--";
-    ui.bmArm.textContent = "--";
-    return;
-  }
-  state.lastBodyMeasurements = bm;
-  ui.bmHeight.textContent = `${bm.height_cm} cm`;
-  ui.bmBust.textContent = `${bm.bust_cm} cm`;
-  ui.bmWaist.textContent = `${bm.waist_cm} cm`;
-  ui.bmHip.textContent = `${bm.hip_cm} cm`;
-  ui.bmArm.textContent = `${bm.arm_cm} cm`;
+  const cm = (value) => Number.isFinite(value) ? `${value.toFixed(1)} cm` : "--";
+  ui.bmHeight.textContent = cm(bm?.height_cm);
+  ui.bmBust.textContent = cm(bm?.bust_cm);
+  ui.bmWaist.textContent = cm(bm?.waist_cm);
+  ui.bmHip.textContent = cm(bm?.hip_cm);
+  ui.bmArm.textContent = cm(bm?.arm_cm);
 }
 
-function updateReadouts(summary, report) {
-  if (summary) {
-    ui.mSteps.textContent = String(summary.total_steps);
-    ui.mGap.textContent = `${(summary.max_seam_gap_m * 1000).toFixed(1)} mm`;
-    ui.mMesh.textContent = `${summary.vertices.toLocaleString()}v`;
-    updateBodyMeasurementsUI(summary.body_measurements);
-  }
-  if (report) {
-    ui.mSteps.textContent = String(report.total_steps);
-    ui.mGap.textContent = `${(report.max_seam_gap_m * 1000).toFixed(1)} mm`;
+function updateReadouts(metrics) {
+  ui.mSteps.textContent = String(metrics.total_steps);
+  ui.mGap.textContent = `${(metrics.max_seam_gap_m * 1000).toFixed(1)} mm`;
+  ui.mMesh.textContent = `${metrics.vertices.toLocaleString()}v`;
+}
+
+function setReadyStatus() {
+  if (sim.available && ui.errorBanner.hidden) {
+    ui.statusText.textContent = state.scene ? `Ready · v${state.version}` : `v${state.version}`;
   }
 }
 
 function stopDrape() {
-  state.playing = false;
+  if (state.run) state.run.cancelled = true;
   ui.btnPlay.textContent = "Drape";
   ui.progressRail.hidden = true;
 }
 
-async function runSteppingLoop(maxSteps = Infinity) {
-  if (state.stepping) return;
-  const gen = state.runGeneration;
-  state.stepping = true;
+function runSteppingLoop(maxSteps = Infinity) {
+  if (state.run || ui.btnPlay.disabled) return;
+  const run = { cancelled: false };
+  state.run = run;
+  const continuous = maxSteps === Infinity;
+  ui.btnPlay.textContent = "Pause";
   ui.progressRail.hidden = false;
-  let done = 0;
+  updateControls();
 
-  try {
-    while ((state.playing || done < maxSteps) && gen === state.runGeneration) {
-      if (!state.playing && done >= maxSteps) break;
-      const batch = maxSteps !== Infinity ? Math.min(2, maxSteps - done) : 1;
-      ui.statusText.textContent = "Draping cloth…";
-      const res = await sim.call("step", { count: batch });
-      if (gen !== state.runGeneration) break;
-
-      viewport.updateCloth(res.clothPositions, res.clothNormals);
-      updateReadouts(null, res.report);
-      done += batch;
-
-      if (maxSteps !== Infinity) {
-        ui.progressFill.style.width = `${Math.min(100, Math.round((done / maxSteps) * 100))}%`;
-        if (done >= maxSteps) break;
-      } else {
-        const pct = Math.max(8, Math.min(100, 100 - res.report.max_seam_gap_m * 180));
-        ui.progressFill.style.width = `${pct}%`;
-      }
-      if (window.__FASHIONCRAFT_STUDIO__) {
-        window.__FASHIONCRAFT_STUDIO__.lastStep = res.report;
-      }
-    }
-  } catch (err) {
+  run.finished = advanceDrape(maxSteps, () => !run.cancelled, (count) => {
+    ui.statusText.textContent = "Draping cloth…";
+    return sim.call("step", { count });
+  }, (res, done) => {
+    if (res.sceneId !== state.scene?.id) return;
+    viewport.updateCloth(res.clothPositions, res.clothNormals);
+    updateReadouts(res.report);
+    const pct = continuous
+      ? Math.max(8, Math.min(100, 100 - res.report.max_seam_gap_m * 180))
+      : done * 100 / maxSteps;
+    ui.progressFill.style.width = `${Math.round(pct)}%`;
+    window.__FASHIONCRAFT_STUDIO__.lastStep = res.report;
+  }).catch(showError).finally(() => {
     stopDrape();
-    showError(err);
-  } finally {
-    state.stepping = false;
-    if (!state.playing) {
-      ui.progressRail.hidden = true;
-      ui.statusText.textContent = `Ready · v${state.version}`;
-    }
-  }
+    state.run = null;
+    updateControls();
+    if (!state.loading && !state.resetting) setReadyStatus();
+  });
+  return run.finished;
 }
 
 function renderSwatches() {
@@ -691,6 +700,8 @@ function renderFreeSewingOptionSliders(design) {
 
     const input = document.createElement("input");
     input.type = "range";
+    input.id = `fs-option-${design.id}-${opt.key}`;
+    lbl.htmlFor = input.id;
     input.min = String(opt.min);
     input.max = String(opt.max);
     input.step = String(opt.step);
@@ -709,110 +720,103 @@ function renderFreeSewingOptionSliders(design) {
   }
 }
 
-async function loadFreeSewingDesign(autoDrape = true) {
-  clearError();
-  stopDrape();
-  const gen = ++state.runGeneration;
-  ui.statusText.textContent = "Drafting FreeSewing pattern…";
-
-  try {
-    const design = FREESEWING_DESIGNS.find((d) => d.id === state.fsDesignId) || FREESEWING_DESIGNS[0];
-    ui.fsDesc.textContent = design.description;
-
-    const bodyEstimate = state.lastBodyMeasurements || {
-      height_cm: Number(ui.rngHeight.value),
-      bust_cm: 88 + (Number(ui.rngWeight.value) - 0.5) * 18,
-      waist_cm: 70 + (Number(ui.rngWeight.value) - 0.5) * 18,
-      hip_cm: 94 + (Number(ui.rngWeight.value) - 0.5) * 18,
-      arm_cm: Number(ui.rngHeight.value) * 0.335,
-    };
-
-    const drafted = draftFreeSewingToFashionCraft({
-      designId: design.id,
-      bodyCm: bodyEstimate,
-      options: state.fsOptionValues,
-      fabricId: state.fsFabricId,
-      colorRgb: state.fsColorRgb,
-    });
-
-    state.activeMode = "freesewing";
-    state.lastFreeSewingSvg = drafted.freesewingSvg;
-    ui.patternTitle.textContent = design.label;
-    ui.patternMeta.textContent = "FreeSewing.js (MIT) · Unfolded seamlines";
-    ui.svgPreview.innerHTML = drafted.freesewingSvg;
-
-    const scene = await sim.call("load", {
-      source: "template",
-      json: JSON.stringify(drafted.template),
-      bodyJson: currentBodyJson(),
-      simOptionsJson: JSON.stringify({ iterations: 12 }),
-    });
-    if (gen !== state.runGeneration) return;
-
-    viewport.setScene(scene);
-    viewport.frameGarment();
-    updateReadouts(scene.summary, null);
-    ui.diagOutput.textContent = JSON.stringify(scene.summary, null, 2);
-    ui.statusText.textContent = `Ready · v${state.version}`;
-
-    window.__FASHIONCRAFT_STUDIO__ = {
-      ready: true,
-      mode: "freesewing",
-      design: design.id,
-      version: state.version,
-      summary: scene.summary,
-    };
-
-    // Sew and drape the FreeSewing panels onto the mannequin automatically in the background worker!
-    if (autoDrape) {
-      await runSteppingLoop(12);
-    }
-  } catch (err) {
-    showError(err);
-  }
+function commitScene(scene, view) {
+  state.scene = { ...view, id: scene.sceneId, summary: scene.summary };
+  viewport.setScene(scene);
+  viewport.frameGarment();
+  ui.patternTitle.textContent = view.title || scene.summary.name || "FashionCraft pattern";
+  ui.patternMeta.textContent = view.meta;
+  ui.svgPreview.innerHTML = view.svg || scene.patternSvg;
+  if (view.importedFile) ui.specEditor.value = view.json;
+  ui.diagOutput.textContent = JSON.stringify({ ...scene.summary, ...(view.importReport && {
+    dxf_import: view.importReport,
+  }) }, null, 2);
+  updateReadouts(scene.summary);
+  updateBodyMeasurementsUI(scene.summary.body_measurements || view.measurements);
+  showNotice(view.notice || "");
+  window.__FASHIONCRAFT_STUDIO__ = {
+    ready: true,
+    mode: view.mode,
+    design: view.designId,
+    sceneId: scene.sceneId,
+    version: state.version,
+    summary: scene.summary,
+  };
 }
 
-async function loadFashionCraftSpec(rawJson, autoDrape = true) {
+async function loadScene(message, prepare, autoSteps) {
+  if (!sim.available || state.loading || state.resetting) return;
+  const bodyJson = currentBodyJson();
+  state.loading = true;
   clearError();
+  updateControls();
   stopDrape();
-  const gen = ++state.runGeneration;
-  ui.statusText.textContent = "Compiling FashionCraft spec…";
+  if (state.run) await state.run.finished;
 
   try {
-    const parsed = JSON.parse(rawJson);
-    const source = parsed && Array.isArray(parsed.panels) && Array.isArray(parsed.fabrics) ? "template" : "spec";
-    const scene = await sim.call("load", {
-      source,
-      json: rawJson,
-      bodyJson: currentBodyJson(),
-      simOptionsJson: JSON.stringify({ iterations: 12 }),
+    ui.statusText.textContent = message;
+    const { source, json, ...view } = await prepare(bodyJson);
+    const scene = await sim.load({
+      source, json, bodyJson, simOptionsJson: JSON.stringify({ iterations: 12 }),
     });
-    if (gen !== state.runGeneration) return;
+    commitScene(scene, view);
+  } catch (error) {
+    showError(error);
+    return;
+  } finally {
+    state.loading = false;
+    updateControls();
+  }
+  setReadyStatus();
+  if (autoSteps && !state.scene.importReport) await runSteppingLoop(autoSteps);
+}
 
-    state.activeMode = "spec";
-    state.lastFreeSewingSvg = "";
-    ui.patternTitle.textContent = scene.summary.name || "FashionCraft pattern";
-    ui.patternMeta.textContent = "FashionCraft parametric compiler · Rest geometry";
-    ui.svgPreview.innerHTML = scene.patternSvg;
-
-    viewport.setScene(scene);
-    viewport.frameGarment();
-    updateReadouts(scene.summary, null);
-    ui.diagOutput.textContent = JSON.stringify(scene.summary, null, 2);
-    ui.statusText.textContent = `Ready · v${state.version}`;
-
-    window.__FASHIONCRAFT_STUDIO__ = {
-      ready: true,
-      mode: "spec",
-      version: state.version,
-      summary: scene.summary,
+async function loadFreeSewingDesign(autoDrape = true) {
+  const design = FREESEWING_DESIGNS.find((d) => d.id === state.fsDesignId);
+  const { fsFabricId: fabricId, fsColorRgb: colorRgb } = state;
+  const options = { ...state.fsOptionValues };
+  ui.fsDesc.textContent = design.description;
+  return loadScene("Measuring mannequin and drafting pattern…", async (bodyJson) => {
+    const measurements = await sim.measureBody(bodyJson);
+    const draft = draftFreeSewingToFashionCraft({ designId: design.id, bodyCm: measurements, options, fabricId, colorRgb });
+    return {
+      source: "template",
+      json: JSON.stringify(draft.template),
+      mode: "freesewing",
+      title: design.label,
+      meta: "FreeSewing.js (MIT) · Unfolded seamlines",
+      svg: draft.freesewingSvg,
+      designId: design.id,
+      measurements,
+      notice: partialDraftNotice(design),
     };
+  }, autoDrape ? FREESEWING_DRAPE_STEPS : 0);
+}
 
-    if (autoDrape) {
-      await runSteppingLoop(10);
-    }
-  } catch (err) {
-    showError(err);
+function specView(rawJson, importReport) {
+  const parsed = JSON.parse(rawJson);
+  return {
+    source: parsed && Array.isArray(parsed.panels) && Array.isArray(parsed.fabrics) ? "template" : "spec",
+    json: rawJson,
+    mode: "spec",
+    meta: importReport ? "DXF · Unsewn pattern geometry" : "FashionCraft · Rest geometry",
+    notice: importReport?.notice,
+    importReport,
+  };
+}
+
+function loadFashionCraftSpec(rawJson, importReport = null) {
+  return loadScene("Arranging FashionCraft pattern…", () => specView(rawJson, importReport), 10);
+}
+
+async function withScene(type, data, apply) {
+  const id = state.scene?.id;
+  if (id === undefined || state.loading) return;
+  try {
+    const result = await sim.call(type, data);
+    if (state.scene?.id === result.sceneId && !state.loading) apply(result);
+  } catch (error) {
+    if (state.scene?.id === id && !state.loading) showError(error);
   }
 }
 
@@ -866,11 +870,13 @@ ui.fcPreset.addEventListener("change", () => {
   if (!preset) return;
   ui.fcDesc.textContent = preset.description;
   ui.specEditor.value = JSON.stringify(preset.spec, null, 2);
-  loadFashionCraftSpec(ui.specEditor.value, true);
+  loadFashionCraftSpec(ui.specEditor.value);
 });
 
 ui.btnApplySpec.addEventListener("click", () => {
-  loadFashionCraftSpec(ui.specEditor.value.trim(), true);
+  const rawJson = ui.specEditor.value.trim();
+  const report = rawJson === state.scene?.json ? state.scene.importReport : null;
+  loadFashionCraftSpec(rawJson, report);
 });
 
 ui.rngGender.addEventListener("input", () => {
@@ -884,36 +890,37 @@ ui.rngWeight.addEventListener("input", () => {
 });
 
 ui.btnApplyBody.addEventListener("click", () => {
-  state.lastBodyMeasurements = null;
-  if (state.activeMode === "freesewing") loadFreeSewingDesign(true);
-  else loadFashionCraftSpec(ui.specEditor.value.trim(), true);
+  if (state.scene.mode === "freesewing") loadFreeSewingDesign();
+  else loadFashionCraftSpec(state.scene.json, state.scene.importReport);
 });
 
 ui.btnPlay.addEventListener("click", () => {
-  if (state.playing) {
-    stopDrape();
-  } else {
-    state.playing = true;
-    ui.btnPlay.textContent = "Pause";
-    runSteppingLoop(Infinity);
-  }
+  if (state.run) stopDrape();
+  else runSteppingLoop();
 });
 
-ui.btnStep.addEventListener("click", () => {
-  stopDrape();
-  runSteppingLoop(5);
-});
+ui.btnStep.addEventListener("click", () => runSteppingLoop(5));
 
 ui.btnReset.addEventListener("click", async () => {
-  stopDrape();
-  state.runGeneration++;
+  if (state.loading || state.resetting || !state.scene) return;
+  state.resetting = true;
   clearError();
+  updateControls();
+  stopDrape();
+  if (state.run) await state.run.finished;
   try {
-    const res = await sim.call("reset");
-    viewport.updateCloth(res.clothPositions, res.clothNormals);
-    updateReadouts(res.summary, null);
-  } catch (err) {
-    showError(err);
+    await withScene("reset", undefined, (res) => {
+      viewport.updateCloth(res.clothPositions, res.clothNormals);
+      updateReadouts(res.summary);
+      state.scene.summary = res.summary;
+      const studio = window.__FASHIONCRAFT_STUDIO__;
+      studio.summary = res.summary;
+      delete studio.lastStep;
+    });
+  } finally {
+    state.resetting = false;
+    updateControls();
+    setReadyStatus();
   }
 });
 
@@ -929,64 +936,59 @@ ui.chkWireframe.addEventListener("change", () => {
 
 ui.btnFrame.addEventListener("click", () => viewport.frameGarment());
 
-ui.btnCheck.addEventListener("click", async () => {
-  try {
-    const res = await sim.call("check");
-    ui.diagOutput.textContent = JSON.stringify(res.report, null, 2);
-  } catch (err) {
-    showError(err);
-  }
-});
+ui.btnCheck.addEventListener("click", () => withScene("check", undefined, ({ report }) => {
+  ui.diagOutput.textContent = JSON.stringify(report, null, 2);
+}));
 
-ui.btnComfort.addEventListener("click", async () => {
-  try {
-    const res = await sim.call("comfort");
-    ui.diagOutput.textContent = JSON.stringify(res.report, null, 2);
-  } catch (err) {
-    showError(err);
-  }
-});
+ui.btnComfort.addEventListener("click", () => withScene("comfort", undefined, ({ report }) => {
+  ui.diagOutput.textContent = JSON.stringify(report, null, 2);
+}));
 
-ui.exportSelect.addEventListener("change", async () => {
+ui.exportSelect.addEventListener("change", () => {
   const kind = ui.exportSelect.value;
   ui.exportSelect.value = "";
-  if (!kind) return;
+  if (!kind || !state.scene || state.loading) return;
   clearError();
-  try {
-    if (kind === "fs-svg") {
-      if (!state.lastFreeSewingSvg) {
-        throw new Error("Switch to a FreeSewing pattern first to export its technical SVG.");
-      }
-      downloadBlob(state.lastFreeSewingSvg, `freesewing-${state.fsDesignId}.svg`, "image/svg+xml");
+  if (kind === "fs-svg") {
+    if (!state.scene.svg) {
+      showError("Choose a FreeSewing pattern to export its technical SVG.");
       return;
     }
-    const res = await sim.call("export", { kind, includeAvatar: ui.chkAvatarVis.checked });
-    if (kind === "glb") downloadBlob(res.bytes, "fashioncraft-drape.glb", "model/gltf-binary");
+    downloadBlob(state.scene.svg, `freesewing-${state.scene.designId}.svg`, "image/svg+xml");
+    return;
+  }
+  withScene("export", { kind, includeAvatar: ui.chkAvatarVis.checked }, (res) => {
+    if (kind === "glb") {
+      downloadBlob(res.bytes, "fashioncraft-drape.glb", "model/gltf-binary");
+      if (res.omittedAssets.length) {
+        showNotice([state.scene.notice, `GLB exported with fabric colors. Missing texture assets: ${res.omittedAssets.join(", ")}.`]
+          .filter(Boolean).join("\n"));
+      }
+    }
     if (kind === "obj") downloadBlob(res.text, "fashioncraft-drape.obj", "text/plain");
     if (kind === "svg") downloadBlob(res.text, "fashioncraft-pattern.svg", "image/svg+xml");
     if (kind === "dxf") downloadBlob(res.text, "fashioncraft-pattern.dxf", "application/dxf");
     if (kind === "json") downloadBlob(res.text, "fashioncraft-template.json", "application/json");
-  } catch (err) {
-    showError(err);
-  }
+  });
 });
 
-ui.fileImport.addEventListener("change", async (e) => {
-  const file = e.target.files?.[0];
+ui.btnImport.addEventListener("click", () => ui.fileImport.click());
+ui.fileImport.addEventListener("change", async () => {
+  const file = ui.fileImport.files?.[0];
+  ui.fileImport.value = "";
   if (!file) return;
-  clearError();
-  try {
+  const dxf = file.name.toLowerCase().endsWith(".dxf");
+  await loadScene("Importing pattern file…", async () => {
     const text = await file.text();
-    const json = file.name.toLowerCase().endsWith(".dxf")
-      ? (await sim.call("importDxf", { dxfText: text })).templateJson
-      : text;
-    ui.specEditor.value = json;
-    await loadFashionCraftSpec(json, true);
-  } catch (err) {
-    showError(err);
-  } finally {
-    ui.fileImport.value = "";
-  }
+    if (!dxf) return { ...specView(text, null), importedFile: true };
+    const { template, ...report } = await sim.call("importDxf", { dxfText: text });
+    const view = specView(JSON.stringify(template, null, 2), report);
+    if (report.issues.length) {
+      view.notice += `\nDXF import findings (${report.issues.length})\n` +
+        report.issues.map((issue) => `${issue.piece || "Drawing"} · ${issue.layer} · ${issue.entity} (${issue.count}) · ${issue.reason}`).join("\n");
+    }
+    return { ...view, importedFile: true };
+  }, dxf ? 0 : 10);
 });
 
 async function bootstrap() {
@@ -1024,7 +1026,8 @@ async function bootstrap() {
     ui.fsFabric.value = firstDesign.defaultFabric;
     renderSwatches();
     renderFreeSewingOptionSliders(firstDesign);
-    setControlsEnabled(true);
+    state.initialized = true;
+    updateControls();
 
     // Start immediately with FreeSewing Teagan drafted & draped live in the background worker.
     await loadFreeSewingDesign(true);
