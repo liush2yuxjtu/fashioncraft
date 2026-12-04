@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FashionCraft WebAssembly Studio</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">FC</span>
+      <div>
+        <h1>FashionCraft <span class="badge">WASM</span></h1>
+        <p class="subtitle">Client-side 2D pattern drafting &amp; CPU VBD+OGC 3D cloth simulation</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button id="btn-play" class="btn primary" disabled>Play</button>
+      <button id="btn-step1" class="btn" disabled>Step +1</button>
+      <button id="btn-step10" class="btn" disabled>Step +10</button>
+      <button id="btn-reset" class="btn" disabled>Reset</button>
+      <span class="sep"></span>
+      <label class="toggle"><input id="chk-wireframe" type="checkbox" /> Wireframe</label>
+      <label class="toggle"><input id="chk-avatar-vis" type="checkbox" checked /> Show avatar</label>
+      <button id="btn-frame" class="btn" disabled>Frame 3D</button>
+    </div>
+    <div id="status-pill" class="status-pill">Loading WASM…</div>
+  </header>
+
+  <main class="workspace">
+    <aside class="panel left-panel">
+      <section class="card">
+        <h2>Garment Preset</h2>
+        <select id="preset-select" disabled></select>
+        <p id="preset-desc" class="muted"></p>
+      </section>
+
+      <section class="card">
+        <h2>Parametric Body</h2>
+        <label class="toggle"><input id="chk-use-avatar" type="checkbox" checked /> Drape on MakeHuman avatar</label>
+        <div class="slider-row">
+          <label for="rng-gender">Gender (F → M)</label>
+          <span id="val-gender" class="mono">0.00</span>
+          <input id="rng-gender" type="range" min="0" max="1" step="0.05" value="0" />
+        </div>
+        <div class="slider-row">
+          <label for="rng-height">Height (cm)</label>
+          <span id="val-height" class="mono">168</span>
+          <input id="rng-height" type="range" min="150" max="195" step="1" value="168" />
+        </div>
+        <div class="slider-row">
+          <label for="rng-weight">Weight</label>
+          <span id="val-weight" class="mono">0.50</span>
+          <input id="rng-weight" type="range" min="0" max="1" step="0.05" value="0.5" />
+        </div>
+      </section>
+
+      <section class="card grow">
+        <div class="card-head">
+          <h2>GarmentSpec JSON</h2>
+          <label class="file-link">
+            Import JSON/DXF
+            <input id="file-import" type="file" accept=".json,.dxf" hidden />
+          </label>
+        </div>
+        <textarea id="spec-editor" spellcheck="false"></textarea>
+        <button id="btn-draft" class="btn primary full" disabled>Draft &amp; Arrange</button>
+      </section>
+
+      <section class="card">
+        <h2>Export</h2>
+        <div class="export-grid">
+          <button id="btn-dl-glb" class="btn" disabled>.glb (3D)</button>
+          <button id="btn-dl-obj" class="btn" disabled>.obj (3D)</button>
+          <button id="btn-dl-svg" class="btn" disabled>.svg (2D)</button>
+          <button id="btn-dl-dxf" class="btn" disabled>.dxf (CAD)</button>
+          <button id="btn-dl-json" class="btn" disabled>.json (Template)</button>
+        </div>
+      </section>
+    </aside>
+
+    <section class="viewport-pane">
+      <canvas id="gl-canvas"></canvas>
+      <div class="viewport-hint">Drag to orbit · Shift-drag or right-drag to pan · Scroll to zoom</div>
+      <div id="error-banner" class="error-banner" hidden></div>
+    </section>
+
+    <aside class="panel right-panel">
+      <section class="card">
+        <h2>2D Pattern Preview</h2>
+        <div id="svg-preview" class="svg-preview"></div>
+      </section>
+
+      <section class="card">
+        <h2>Telemetry</h2>
+        <dl class="metrics" id="metrics-list">
+          <dt>Steps</dt><dd id="m-steps" class="mono">0</dd>
+          <dt>Sim time</dt><dd id="m-time" class="mono">0.000 s</dd>
+          <dt>Last step</dt><dd id="m-stepms" class="mono">—</dd>
+          <dt>Max seam gap</dt><dd id="m-gap" class="mono">—</dd>
+          <dt>Mesh</dt><dd id="m-mesh" class="mono">—</dd>
+          <dt>Contacts</dt><dd id="m-contacts" class="mono">0</dd>
+          <dt>Body (cm)</dt><dd id="m-body" class="mono">—</dd>
+        </dl>
+      </section>
+
+      <section class="card grow">
+        <div class="card-head">
+          <h2>Diagnostics</h2>
+          <div class="mini-actions">
+            <button id="btn-check" class="btn small" disabled>Fit Check</button>
+            <button id="btn-comfort" class="btn small" disabled>Comfort</button>
+          </div>
+        </div>
+        <pre id="diag-output" class="diag-output">Ready. Click Play or Step to drape the garment.</pre>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
