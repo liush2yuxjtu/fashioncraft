@@ -2301,39 +2301,33 @@
   function findBoundMapImage() {
     if (!state.importedImages || state.importedImages.size === 0) return null;
     if (state.fitMode === "cloth") return null;
-    var view = activeMapView();
     var telemetry = state.importedTelemetry;
-    if (telemetry && Array.isArray(telemetry.images) && telemetry.images.length > 0) {
-      var candidate = null;
-      for (var i = 0; i < telemetry.images.length; i++) {
-        var entry = telemetry.images[i];
-        if (entry.channel === state.fitMode && entry.view === view) {
-          candidate = entry;
+    // Fail-closed: never draw an unverified PNG onto the 3D canvas before telemetry SHA-256 verification.
+    if (!telemetry || !Array.isArray(telemetry.images) || telemetry.images.length === 0) {
+      return null;
+    }
+    var view = activeMapView();
+    var candidate = null;
+    for (var i = 0; i < telemetry.images.length; i++) {
+      var entry = telemetry.images[i];
+      if (entry.channel === state.fitMode && entry.view === view) {
+        candidate = entry;
+        break;
+      }
+    }
+    if (!candidate) {
+      for (var j = 0; j < telemetry.images.length; j++) {
+        if (telemetry.images[j].channel === state.fitMode && telemetry.images[j].view === "front") {
+          candidate = telemetry.images[j];
           break;
         }
       }
-      if (!candidate) {
-        for (var j = 0; j < telemetry.images.length; j++) {
-          if (telemetry.images[j].channel === state.fitMode && telemetry.images[j].view === "front") {
-            candidate = telemetry.images[j];
-            break;
-          }
-        }
-      }
-      if (!candidate || !candidate.file) return null;
-      var rec = state.importedImages.get(String(candidate.file).toLowerCase());
-      if (!rec) return null;
-      if (candidate.sha256 && rec.sha256 && String(candidate.sha256).toLowerCase() !== rec.sha256) {
-        return null;
-      }
-      return rec.img;
     }
-    var directKey = (state.fitMode + "_" + view + ".png").toLowerCase();
-    var directRec = state.importedImages.get(directKey);
-    if (directRec) return directRec.img;
-    var frontKey = (state.fitMode + "_front.png").toLowerCase();
-    var frontRec = state.importedImages.get(frontKey);
-    return frontRec ? frontRec.img : null;
+    if (!candidate || !candidate.file || !candidate.sha256) return null;
+    var rec = state.importedImages.get(String(candidate.file).toLowerCase());
+    if (!rec || !rec.sha256) return null;
+    if (String(candidate.sha256).toLowerCase() !== rec.sha256) return null;
+    return rec.img;
   }
 
   function render3D() {
@@ -3084,7 +3078,11 @@
         }
         state.importedImages.set(lowerName, { img: loaded.img, url: loaded.url, sha256: digest });
         render3D();
-        showToast("已绑定贴图 · " + baseName);
+        if (state.importedTelemetry && Array.isArray(state.importedTelemetry.images)) {
+          showToast("已绑定贴图 · " + baseName);
+        } else {
+          showToast("已暂存贴图 · 等待遥测校验");
+        }
       }
       return;
     }

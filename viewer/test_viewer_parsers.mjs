@@ -424,6 +424,10 @@ test("fashioncraft-lite-viewer.html inline JS has valid syntax and follows offli
   assert.ok(html.includes("escapeAttr("), "inline viewer must escape dynamic SVG/DOM attributes");
   assert.ok(html.includes("sha256Hex("), "inline viewer must verify PNG SHA-256 against telemetry");
   assert.ok(html.includes("state.importedImages.clear()"), "resetDocumentState must clear imported map images");
+  assert.ok(
+    html.includes("if (!telemetry || !Array.isArray(telemetry.images) || telemetry.images.length === 0)"),
+    "findBoundMapImage must fail-closed before telemetry SHA-256 verification"
+  );
 });
 
 test("deflated native .fcraft and indexed .glb decode real 2D/3D geometry without dependencies", () => {
