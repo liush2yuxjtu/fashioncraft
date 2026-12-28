@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FashionCraft Multi-Format Lite Viewer</title>
+<style>
+  :root {
+    --bg: #F7F5F0;
+    --ink: #171614;
+    --muted: #6C6963;
+    --hairline: rgba(24, 23, 21, 0.10);
+    --glass: rgba(255, 255, 255, 0.82);
+    --accent: #BD3C2F;
+    --ok: #2D6A4F;
+    --stage-a: #F2F4F8;
+    --stage-b: #E6EAF0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; min-height: 560px;
+    background: var(--bg); color: var(--ink);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  }
+  header {
+    height: 46px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; border-bottom: 1px solid var(--hairline); background: var(--bg);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .dot.warn { background: var(--accent); }
+  .formats { display: flex; gap: 6px; font-size: 11px; color: var(--muted); }
+  .fmt { padding: 2px 7px; border: 1px solid var(--hairline); border-radius: 999px; background: rgba(255,255,255,.55); }
+  .fmt.active { color: var(--ink); border-color: var(--ink); font-weight: 600; }
+  .actions { display: flex; gap: 8px; }
+  button, label.btn {
+    border: 1px solid var(--hairline); background: var(--glass); color: var(--ink);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+    backdrop-filter: blur(12px);
+  }
+  button:hover, label.btn:hover { border-color: var(--ink); }
+  main {
+    height: 520px; display: grid;
+    grid-template-columns: 68% 32%;
+  }
+  .pane {
+    position: relative; overflow: hidden; border-right: 1px solid var(--hairline);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .side { display: grid; grid-template-rows: 1fr 1fr; height: 100%; }
+  .side .pane { border-right: none; border-bottom: 1px solid var(--hairline); cursor: pointer; }
+  .side .pane:last-child { border-bottom: none; }
+  .stage-3d { background: linear-gradient(180deg, var(--stage-a), var(--stage-b)); }
+  .stage-2d { background: var(--bg); }
+  .stage-info { background: #FAF8F4; padding: 14px; align-items: flex-start; justify-content: flex-start; flex-direction: column; gap: 8px; overflow: auto; }
+  .tag {
+    position: absolute; top: 10px; left: 12px; font-size: 11px; font-weight: 600;
+    padding: 3px 9px; border-radius: 999px; background: var(--glass);
+    border: 1px solid var(--hairline); backdrop-filter: blur(10px);
+  }
+  .capsule {
+    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 5;
+    display: flex; gap: 4px; padding: 4px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--hairline);
+    backdrop-filter: blur(14px);
+  }
+  .capsule button { border: none; background: transparent; padding: 5px 11px; white-space: nowrap; }
+  .capsule button.on { background: var(--ink); color: #fff; }
+  svg.board { width: 92%; height: 80%; margin-bottom: 24px; }
+  .piece { fill: #FFFFFF; stroke: #171614; stroke-width: 1.8; transition: fill .15s; cursor: pointer; }
+  .piece:hover, .piece.sel { fill: rgba(189, 60, 47, 0.12); stroke: var(--accent); stroke-width: 2.3; }
+  .seam { stroke: #2D6A4F; stroke-width: 2; stroke-dasharray: 5 4; fill: none; opacity: .82; }
+  .seam.hot { stroke: var(--accent); stroke-width: 3; opacity: 1; }
+  .metric-row { width: 100%; display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--hairline); font-size: 12px; }
+  .metric-row span, .metric-row strong { white-space: nowrap; }
+  .metric-row strong { font-weight: 600; }
+  .seam-item { width: 100%; display: flex; justify-content: space-between; gap: 6px; padding: 5px 6px; border-radius: 8px; cursor: pointer; font-size: 11.5px; }
+  .seam-item strong { white-space: nowrap; }
+  .seam-item:hover, .seam-item.hot { background: rgba(189, 60, 47, 0.10); color: var(--accent); }
+  #fileInput { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="healthDot"></span>
+    <span id="styleTitle">基础 T 恤样衣</span>
+    <div class="formats" id="formatBar">
+      <span class="fmt active" data-fmt="fcraft">FCRAFT</span>
+      <span class="fmt" data-fmt="dxf">DXF</span>
+      <span class="fmt" data-fmt="glb">GLB</span>
+      <span class="fmt" data-fmt="zprj">CLO</span>
+      <span class="fmt" data-fmt="sproj">Style3D</span>
+    </div>
+  </div>
+  <div class="actions">
+    <label class="btn" for="fileInput">导入</label>
+    <input id="fileInput" type="file" accept=".json,.fcraft,.dxf,.obj,.glb,.zprj,.sproj" />
+    <button id="swapBtn">换主窗</button>
+    <button id="exportBtn">导出</button>
+  </div>
+</header>
+
+<main id="workspace">
+  <section class="pane stage-2d" id="heroPane">
+    <span class="tag" id="heroTag">纸样</span>
+    <svg class="board" id="patternSvg" viewBox="0 0 640 420" aria-label="2D 裁片视图"></svg>
+    <div class="capsule" id="heroCapsule">
+      <button class="on" data-mode="pattern">裁片</button>
+      <button data-mode="seams">缝线</button>
+      <button data-mode="fit">热图</button>
+    </div>
+  </section>
+  <aside class="side">
+    <section class="pane stage-3d" id="stage3dPane" title="点击换入主窗">
+      <span class="tag">试身</span>
+      <svg viewBox="0 0 260 240" width="84%" height="84%" id="drapeSvg" aria-label="3D 试身预览">
+        <defs>
+          <linearGradient id="clothGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#ECE7DF"/>
+            <stop offset="100%" stop-color="#CFC7BA"/>
+          </linearGradient>
+          <linearGradient id="fitGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38A169"/>
+            <stop offset="65%" stop-color="#ECC94B"/>
+            <stop offset="100%" stop-color="#3182CE"/>
+          </linearGradient>
+        </defs>
+        <ellipse cx="130" cy="218" rx="54" ry="8" fill="rgba(23,22,20,.10)"/>
+        <path id="garmentSilhouette" d="M88,48 Q130,66 172,48 L206,82 L188,108 L170,96 L172,204 Q130,212 88,204 L90,96 L72,108 L54,82 Z" fill="url(#clothGrad)" stroke="#171614" stroke-width="1.6"/>
+        <path d="M88,48 L88,204 M172,48 L172,204" stroke="#2D6A4F" stroke-width="1.2" stroke-dasharray="4 3" opacity=".65"/>
+      </svg>
+    </section>
+    <section class="pane stage-info" id="seamPane">
+      <span class="tag" style="position:static;margin-bottom:4px;">缝合与核验</span>
+      <div class="metric-row"><span>引擎</span><strong id="solverLabel">VBD / NeDO</strong></div>
+      <div class="metric-row"><span>红区状态</span><strong id="verdictLabel" style="color:var(--ok);">通过</strong></div>
+      <div id="seamList" style="width:100%;"></div>
+    </section>
+  </aside>
+</main>
+
+<script>
+const sampleBundle = {
+  style_name: "基础 T 恤样衣",
+  primary_engine: "fashioncraft",
+  solver_handoff: { backend: "nedo_neural", particle_distance_mm: 5.0 },
+  drc_gate: { ok: true },
+  seam_graph: {
+    pieces: [
+      { piece_id: "front", name: "前片", d: "M72,56 Q128,88 184,56 L220,74 Q202,126 218,166 L212,332 Q128,342 44,332 L38,166 Q54,126 36,74 Z", cx: 128, cy: 205 },
+      { piece_id: "back", name: "后片", d: "M282,56 Q338,68 394,56 L430,74 Q414,126 428,166 L422,332 Q338,342 254,332 L248,166 Q262,126 246,74 Z", cx: 338, cy: 205 },
+      { piece_id: "sleeve_l", name: "左袖", d: "M478,96 Q536,36 594,96 L584,186 Q536,192 488,186 Z", cx: 536, cy: 132 },
+      { piece_id: "sleeve_r", name: "右袖", d: "M478,246 Q536,186 594,246 L584,336 Q536,342 488,336 Z", cx: 536, cy: 282 }
+    ],
+    seam_edges: [
+      { seam_id: "shoulder_l", edge_a: "前片.肩", edge_b: "后片.肩", ease_mm: 0.0, p1: [54, 65], p2: [264, 65] },
+      { seam_id: "side_l", edge_a: "前片.侧缝", edge_b: "后片.侧缝", ease_mm: 0.4, p1: [42, 248], p2: [252, 248] },
+      { seam_id: "armhole_l", edge_a: "前片.袖窿", edge_b: "左袖.袖山", ease_mm: 11.2, p1: [212, 120], p2: [484, 96] },
+      { seam_id: "armhole_r", edge_a: "后片.袖窿", edge_b: "右袖.袖山", ease_mm: 11.0, p1: [422, 120], p2: [484, 246] }
+    ]
+  }
+};
+
+let currentBundle = sampleBundle;
+let currentMode = "pattern";
+let hotSeam = null;
+let swapped = false;
+
+function render() {
+  document.getElementById("styleTitle").textContent = currentBundle.style_name || "未命名样衣";
+  const ok = !currentBundle.drc_gate || currentBundle.drc_gate.ok !== false;
+  document.getElementById("healthDot").className = ok ? "dot" : "dot warn";
+  document.getElementById("verdictLabel").textContent = ok ? "通过" : "待修红区";
+  document.getElementById("verdictLabel").style.color = ok ? "var(--ok)" : "var(--accent)";
+
+  const svg = document.getElementById("patternSvg");
+  const pieces = currentBundle.seam_graph?.pieces || [];
+  const seams = currentBundle.seam_graph?.seam_edges || [];
+
+  let markup = "";
+  pieces.forEach((p, idx) => {
+    if (p.d) {
+      markup += `<g><path class="piece" d="${p.d}" data-piece="${p.piece_id}"/>` +
+        `<text x="${p.cx}" y="${p.cy}" text-anchor="middle" fill="#171614" font-size="13" font-weight="600">${p.name || p.piece_id}</text></g>`;
+    } else {
+      const [x, y, w, h] = p.box || [40 + (idx % 3) * 195, 45 + Math.floor(idx / 3) * 185, 165, 155];
+      markup += `<g><rect class="piece" x="${x}" y="${y}" width="${w}" height="${h}" rx="12" data-piece="${p.piece_id}"/>` +
+        `<text x="${x + w / 2}" y="${y + h / 2}" text-anchor="middle" fill="#171614" font-size="13" font-weight="600">${p.name || p.piece_id}</text></g>`;
+    }
+  });
+
+  if (currentMode === "seams" || hotSeam) {
+    seams.forEach((s, idx) => {
+      const p1 = s.p1 || [110, 80 + idx * 55];
+      const p2 = s.p2 || [310, 80 + idx * 55];
+      const hot = hotSeam === s.seam_id ? "hot" : "";
+      markup += `<path class="seam ${hot}" d="M${p1[0]},${p1[1]} Q${(p1[0]+p2[0])/2},${Math.min(p1[1],p2[1])-26} ${p2[0]},${p2[1]}"/>`;
+    });
+  }
+  svg.innerHTML = markup;
+
+  const sil = document.getElementById("garmentSilhouette");
+  sil.setAttribute("fill", currentMode === "fit" ? "url(#fitGrad)" : "url(#clothGrad)");
+
+  const list = document.getElementById("seamList");
+  list.innerHTML = seams.map(s => `
+    <div class="seam-item ${hotSeam === s.seam_id ? "hot" : ""}" data-seam="${s.seam_id}">
+      <span>${s.edge_a} ↔ ${s.edge_b}</span>
+      <strong>${s.ease_mm >= 0 ? "+" : ""}${Number(s.ease_mm || 0).toFixed(1)} mm</strong>
+    </div>`).join("");
+
+  list.querySelectorAll(".seam-item").forEach(el => {
+    el.onmouseenter = () => { hotSeam = el.dataset.seam; render(); };
+    el.onmouseleave = () => { hotSeam = null; render(); };
+  });
+}
+
+document.getElementById("heroCapsule").addEventListener("click", (e) => {
+  if (e.target.tagName !== "BUTTON") return;
+  currentMode = e.target.dataset.mode;
+  document.querySelectorAll("#heroCapsule button").forEach(b => b.classList.toggle("on", b === e.target));
+  render();
+});
+
+document.getElementById("swapBtn").addEventListener("click", () => {
+  swapped = !swapped;
+  const hero = document.getElementById("heroPane");
+  const side3d = document.getElementById("stage3dPane");
+  const tmp = hero.innerHTML;
+  hero.innerHTML = side3d.innerHTML;
+  side3d.innerHTML = tmp;
+  hero.className = swapped ? "pane stage-3d" : "pane stage-2d";
+  side3d.className = swapped ? "pane stage-2d" : "pane stage-3d";
+  if (!swapped) render();
+});
+
+document.getElementById("fileInput").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const ext = file.name.split(".").pop().toLowerCase();
+  document.querySelectorAll(".fmt").forEach(el => el.classList.toggle("active", el.dataset.fmt === ext));
+  if (ext === "json") {
+    try {
+      const parsed = JSON.parse(await file.text());
+      currentBundle = parsed.seam_graph ? parsed : { style_name: file.name, drc_gate: { ok: true }, seam_graph: parsed };
+      render();
+    } catch (_) {}
+  } else {
+    currentBundle = { ...currentBundle, style_name: file.name };
+    render();
+  }
+});
+
+document.getElementById("exportBtn").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(currentBundle, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "fashioncraft-lite-viewer-bundle.json";
+  a.click();
+});
+
+render();
+</script>
+</body>
+</html>
