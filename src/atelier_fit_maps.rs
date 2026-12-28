@@ -509,16 +509,12 @@ fn garment_matches_template(
         }
     }
 
-    for (actual_m, exp_m) in garment.materials.iter().zip(&expected.materials) {
-        let same = (actual_m.warp - exp_m.warp).abs() <= 1e-9
-            && (actual_m.weft - exp_m.weft).abs() <= 1e-9
-            && (actual_m.shear - exp_m.shear).abs() <= 1e-9
-            && (actual_m.density - exp_m.density).abs() <= 1e-9
-            && (actual_m.bend_warp - exp_m.bend_warp).abs() <= 1e-9
-            && (actual_m.bend_weft - exp_m.bend_weft).abs() <= 1e-9;
-        if !same {
-            return mismatch();
-        }
+    if garment.inert != expected.inert
+        || garment.vertex_material != expected.vertex_material
+        || garment.layers != expected.layers
+        || canonical_sha256(&garment.materials) != canonical_sha256(&expected.materials)
+    {
+        return mismatch();
     }
 
     Ok(())
@@ -1448,6 +1444,30 @@ mod tests {
         let garment = template.compile().unwrap();
         let mut mutated = template.clone();
         mutated.panels[0].pattern.width += 0.02;
+        let out = document::tempdir().unwrap();
+        let err = write_fit_maps(
+            out.path(),
+            FitMapsInput {
+                template: &mutated,
+                garment: &garment,
+                state: &garment.initial_state,
+                avatar: None,
+                backend: SolverBackend::FashionCraftVbd,
+                frame: FitMapsFrame::InitialPlacement,
+                pressure: FitMapsPressure::Unavailable,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rejects_stale_compiled_garment_after_material_compression_ratio_edit() {
+        let template = GarmentTemplate::two_panel_demo();
+        let garment = template.compile().unwrap();
+        let mut mutated = template.clone();
+        mutated.fabrics[0].properties.compression_ratio = 0.55;
         let out = document::tempdir().unwrap();
         let err = write_fit_maps(
             out.path(),

@@ -290,7 +290,18 @@ pub fn run_2d_drc_gate(template: &GarmentTemplate, body_cm: Option<[f64; 6]>) ->
     let mut issues = Vec::new();
 
     // 0. Structural seam reference and normalized interval validation (matches native compiler rules).
+    let unsewn: std::collections::HashSet<&str> = template
+        .deactivated_panels
+        .iter()
+        .filter(|d| d.sewing)
+        .map(|d| d.panel.as_str())
+        .collect();
     for seam in &template.seams {
+        let is_suppressed = template.inactive_seams.contains(&seam.id)
+            || seam.references().any(|r| unsewn.contains(r.panel.as_str()));
+        if is_suppressed {
+            continue;
+        }
         for bref in seam.references() {
             let panel = template.panels.iter().find(|p| p.id == bref.panel);
             let Some(panel) = panel else {
@@ -643,7 +654,7 @@ mod tests {
         let handoff = export_solver_handoff(&missing_panel, SolverBackend::NedoNeural, "colab_l4", 5.0);
         assert!(!handoff.drc_passed);
 
-        // 2. Out-of-bounds interval [0.0, 1.1] must fail DRC.
+        // 2. Out-of-bounds interval [0.0, 1.1] must fail DRC when active.
         let mut bad_range = presets::basic(GarmentKind::Tshirt, 6);
         bad_range.seams[0].a.range = [0.0, 1.1];
         let drc_range = run_2d_drc_gate(&bad_range, None);
@@ -654,6 +665,14 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "drc_invalid_seam_range")
         );
+
+        // 3. Inactive seam with out-of-bounds interval matches native compiler suppression.
+        let mut inactive_bad = presets::basic(GarmentKind::Tshirt, 6);
+        let seam_id = inactive_bad.seams[0].id.clone();
+        inactive_bad.seams[0].a.range = [0.0, 1.1];
+        inactive_bad.inactive_seams.insert(seam_id);
+        let drc_inactive = run_2d_drc_gate(&inactive_bad, None);
+        assert!(drc_inactive.ok, "inactive seam should not block DRC: {:?}", drc_inactive.issues);
     }
 
     #[test]
