@@ -27,7 +27,36 @@ pub struct OpenTechPackExport {
     pub bill_of_materials: Vec<BomItem>,
     pub pieces: Vec<CutPiece>,
     pub construction: Construction,
+    #[serde(default)]
+    pub pom_measurements: Vec<PomMeasurement>,
+    #[serde(default)]
+    pub colorways: Vec<Colorway>,
     pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PomMeasurement {
+    pub code: String,
+    pub label: String,
+    pub source_id: String,
+    pub value_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Colorway {
+    pub id: String,
+    pub name: String,
+    pub fabrics: Vec<ColorwayFabric>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorwayFabric {
+    pub fabric_id: String,
+    pub fabric_name: String,
+    pub hex_color: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +294,7 @@ impl OpenTechPackExport {
                 }
             })
             .collect();
-        let seams = graph
+        let seams: Vec<ConstructionSeam> = graph
             .seam_edges
             .into_iter()
             .zip(&template.seams)
@@ -286,6 +315,67 @@ impl OpenTechPackExport {
             })
             .collect();
 
+        let mut pom_measurements = Vec::new();
+        for panel in &template.panels {
+            let (width_m, height_m) = if let Some(poly) = &panel.polygon {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for pt in &poly.points {
+                    min_x = min_x.min(pt.x);
+                    min_y = min_y.min(pt.y);
+                    max_x = max_x.max(pt.x);
+                    max_y = max_y.max(pt.y);
+                }
+                ((max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+            } else {
+                (panel.pattern.width, panel.pattern.height)
+            };
+            pom_measurements.push(PomMeasurement {
+                code: format!("POM_{}_WIDTH", panel.id.to_ascii_uppercase()),
+                label: format!("{} max width", panel.name),
+                source_id: panel.id.clone(),
+                value_mm: (width_m * 1000.0 * 100.0).round() / 100.0,
+            });
+            pom_measurements.push(PomMeasurement {
+                code: format!("POM_{}_LENGTH", panel.id.to_ascii_uppercase()),
+                label: format!("{} max length", panel.name),
+                source_id: panel.id.clone(),
+                value_mm: (height_m * 1000.0 * 100.0).round() / 100.0,
+            });
+        }
+        for seam in seams.iter().filter(|s| s.active) {
+            pom_measurements.push(PomMeasurement {
+                code: format!("POM_SEAM_{}", seam.id.to_ascii_uppercase()),
+                label: format!("Seam {} length", seam.location),
+                source_id: seam.id.clone(),
+                value_mm: seam.length_a_mm,
+            });
+        }
+
+        let colorway_fabrics: Vec<ColorwayFabric> = template
+            .fabrics
+            .iter()
+            .map(|f| {
+                let rgb = template
+                    .fabric_appearance
+                    .get(&f.id)
+                    .map(|a| a.color_srgb)
+                    .unwrap_or([235, 232, 224]);
+                ColorwayFabric {
+                    fabric_id: f.id.clone(),
+                    fabric_name: f.name.clone(),
+                    hex_color: format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                }
+            })
+            .collect();
+        let colorways = vec![Colorway {
+            id: "cw_default".into(),
+            name: "Default".into(),
+            fabrics: colorway_fabrics,
+        }];
+
         let mut pack = Self {
             format: FORMAT.into(),
             schema_version: SCHEMA_VERSION.into(),
@@ -295,6 +385,8 @@ impl OpenTechPackExport {
             bill_of_materials,
             pieces,
             construction: Construction { notes, seams },
+            pom_measurements,
+            colorways,
             provenance: Provenance {
                 plan_sha256: graph.plan_sha256,
                 sha256: String::new(),
@@ -393,6 +485,9 @@ mod tests {
             readback.construction.notes,
             ["Buttonhole closure-hole on right"]
         );
+        assert!(readback.pom_measurements.len() >= 5);
+        assert_eq!(readback.colorways.len(), 1);
+        assert!(readback.colorways[0].fabrics[0].hex_color.starts_with('#'));
     }
 
     #[test]

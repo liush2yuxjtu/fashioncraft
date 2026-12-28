@@ -1489,8 +1489,26 @@ export function detectAndParseBundle(filename, bytesOrText) {
     };
   }
 
+/**
+ * Detect CLO3D 2026+ proprietary native binary header:
+ *   " ZPRJ       CLO " (20 5a 50 52 4a 20 20 20 20 20 20 20 43 4c 4f 20)
+ *   " ZPAC       CLO " (20 5a 50 41 43 20 20 20 20 20 20 20 43 4c 4f 20)
+ */
+function inspectCloNativeHeader(bytes) {
+  if (bytes.length < 16) return { valid: false, kind: null, magic: null };
+  const head = textDecoder.decode(bytes.subarray(0, 16));
+  if (head.startsWith(" ZPRJ") && head.includes("CLO")) {
+    return { valid: true, kind: "zprj", magic: head.trim() };
+  }
+  if (head.startsWith(" ZPAC") && head.includes("CLO")) {
+    return { valid: true, kind: "zpac", magic: head.trim() };
+  }
+  return { valid: false, kind: null, magic: null };
+}
+
   if (ext === "fcraft" || ext === "zprj" || ext === "zpac" || ext === "sproj") {
     const zip = inspectZipContainer(bytes);
+    const cloNative = (ext === "zprj" || ext === "zpac") ? inspectCloNativeHeader(bytes) : { valid: false, kind: null, magic: null };
     const engineMap = {
       fcraft: { format: "fcraft", engine: "fashioncraft", label: "FCRAFT 工程" },
       zprj: { format: "zprj", engine: "clo3d", label: "CLO 工程" },
@@ -1516,17 +1534,20 @@ export function detectAndParseBundle(filename, bytesOrText) {
 
     const mimetype = zip.storedTexts.mimetype ? zip.storedTexts.mimetype.trim() : null;
     const hasInlineGeometry = Boolean(parsedPayload && (parsedPayload.pattern2d || parsedPayload.mesh3d || parsedPayload.panels?.length));
+    const magicValid = zip.magicValid || cloNative.valid;
+    const container = zip.magicValid ? "zip" : (cloNative.valid ? "clo_binary" : "unknown");
+    const magic = zip.magicValid ? zip.magic : cloNative.magic;
 
     return {
       filename: baseName,
       format: info.format,
       kind: "archive_container",
       engine: info.engine,
-      label: info.label,
-      supported: zip.magicValid,
-      magicValid: zip.magicValid,
-      container: "zip",
-      magic: zip.magic,
+      label: cloNative.valid ? `${info.label} (CLO 原生二进制)` : info.label,
+      supported: magicValid,
+      magicValid,
+      container,
+      magic,
       parsed: parsedPayload,
       metadata: {
         byteLength: bytes.length,

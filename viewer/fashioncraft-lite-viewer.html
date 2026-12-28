@@ -1656,6 +1656,10 @@
     }
     if (ext === "fcraft" || ext === "zprj" || ext === "zpac" || ext === "sproj") {
       var zip = inspectZipContainer(bytes);
+      var cloHead = (ext === "zprj" || ext === "zpac") && bytes.length >= 16
+        ? textDecoder.decode(bytes.subarray(0, 16))
+        : "";
+      var cloNativeValid = (cloHead.indexOf(" ZPRJ") === 0 || cloHead.indexOf(" ZPAC") === 0) && cloHead.indexOf("CLO") >= 0;
       var meta = {
         fcraft: { format: "fcraft", badge: "FCRAFT", label: "FCRAFT 工程" },
         zprj: { format: "zprj", badge: "CLO", label: "CLO 工程" },
@@ -1673,13 +1677,15 @@
           try { embedded = buildFcraftParsedPayload(JSON.parse(zip.storedTexts[jKey]), zip.extractedBytes); } catch (_) {}
         }
       }
+      var magicValid = zip.magicValid || cloNativeValid;
       return {
         filename: baseName,
         format: meta.format,
         badge: meta.badge,
-        label: meta.label,
-        supported: zip.magicValid,
-        magicValid: zip.magicValid,
+        label: cloNativeValid ? (meta.label + " (CLO 原生二进制)") : meta.label,
+        supported: magicValid,
+        magicValid: magicValid,
+        container: zip.magicValid ? "zip" : (cloNativeValid ? "clo_binary" : "unknown"),
         parsed: embedded,
         entryCount: zip.entries.length
       };

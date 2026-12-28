@@ -1,31 +1,39 @@
-//! Headless Atelier garments, seam checks and fit evidence.
+//! Headless Atelier garments, seam checks, 3D fit maps, avatars, tech packs, and 5-tool MCP.
 use clap::{Parser, Subcommand, ValueEnum};
 use fashioncraft::{
-    atelier_bridge::{export_seam_edge_graph, export_solver_handoff, run_2d_drc_gate},
+    atelier_avatars::{self, ASIAN_FEMALE_PRESETS},
+    atelier_bridge::{
+        apply_particle_distance_mm, build_red_zone_off_report, export_lite_viewer_manifest,
+        export_seam_edge_graph, export_solver_handoff, load_template_from_path,
+        recommended_vbd_settings, run_2d_drc_gate,
+    },
     atelier_fit_maps::{self, FitMapsFrame, FitMapsInput, FitMapsPressure, SolverBackend},
     atelier_mcp::AtelierMcp,
     atelier_plugins::CompanyPluginConfig,
+    atelier_techpack::OpenTechPackExport,
     avatar::{MeshCollider, SurfaceMesh},
     garment::{CompiledGarment, GarmentTemplate, presets},
     model::State,
     vbd::{VbdSettings, VbdSolver},
 };
-use serde::Serialize;
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
 
-const SUBDIVISIONS: u32 = 1;
-const PREVIEW_STEPS: usize = 30;
+const DEFAULT_SUBDIVISIONS: u32 = 1;
+const DEFAULT_PREVIEW_STEPS: usize = 30;
 const MANNEQUIN: &str = include_str!("../../assets/makehuman/mannequin.obj");
 
 #[derive(Parser)]
 #[command(
     name = "atelier-cli",
-    about = "Export garment construction and headless 3D fit evidence"
+    about = "Headless garment construction, 3D fit maps, Asian avatars, tech pack export, and 5-tool MCP"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,38 +42,111 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print the preset's seam graph as JSON.
+    /// Print the garment's seam graph as JSON.
     SeamGraph {
+        #[arg(long)]
+        input: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
         preset: Preset,
     },
-    /// Print the preset's 2D design-rule check as JSON.
+    /// Print the garment's 2D design-rule check as JSON.
     Drc {
+        #[arg(long)]
+        input: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
         preset: Preset,
     },
-    /// Write PNGs and numeric telemetry. VBD samples a short CPU preview.
-    /// Newton and NeDO selections map the initial placement for handoff.
+    /// Write 25 PNG fit maps and numeric telemetry. Supports custom templates, particle distance (e.g. 5 mm),
+    /// Asian GB/T 1335 avatars, 10 Anny postures, and external GPU supplied states.
     FitMaps {
         #[arg(long)]
         out_dir: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
         preset: Preset,
         #[arg(long, value_enum, default_value_t = Backend::FashionCraftVbd)]
         backend: Backend,
+        /// Target mesh edge length in mm (3.0..=500.0). Automatically raises per-panel budget for <= 15 mm.
+        #[arg(long)]
+        particle_distance_mm: Option<f64>,
+        /// Maximum CPU VBD steps to run (default 30).
+        #[arg(long, default_value_t = DEFAULT_PREVIEW_STEPS)]
+        steps: usize,
+        /// Optional early-stop RMS speed threshold in m/s (e.g. 0.02) once cloth settles.
+        #[arg(long)]
+        settle_rms: Option<f64>,
+        /// Built-in avatar preset: mannequin, gbt_1335_160_84a, gbt_1335_165_88a, gbt_1335_170_92a, or none.
+        #[arg(long, default_value = "mannequin")]
+        avatar: String,
+        /// Optional external OBJ avatar file (overrides --avatar).
+        #[arg(long)]
+        avatar_obj: Option<PathBuf>,
+        /// Optional diagnostic posture ID (e.g. arms_raised_high, seated_90deg) for built-in Asian presets.
+        #[arg(long)]
+        pose: Option<String>,
+        /// Rayon CPU thread count (default 2 for thermal safety; pass e.g. 8 on Boat VM).
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+        /// Optional JSON file containing external GPU-solved vertex positions (`positions_m`) and optional `pressure_pa`.
+        #[arg(long)]
+        supplied_state: Option<PathBuf>,
     },
-    /// Print the preset's solver handoff metadata as JSON.
+    /// Print the garment's solver handoff metadata as JSON.
     SolverHandoff {
         #[arg(long, value_enum)]
         backend: Backend,
+        #[arg(long)]
+        input: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
         preset: Preset,
+        #[arg(long, default_value_t = 5.0)]
+        particle_distance_mm: f64,
+    },
+    /// List or inspect GB/T 1335 Asian female dress-form presets and 10 Anny postures.
+    Avatars {
+        /// Optional preset ID (e.g. gbt_1335_165_88a) to reshape and measure in 3D.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Optional posture ID to apply before measuring.
+        #[arg(long)]
+        pose: Option<String>,
+    },
+    /// Export an OpenTechPack / Kobo-compatible JSON tech pack with POM table and colorways.
+    Techpack {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
+        preset: Preset,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Print the 6-stage lite-viewer.ax.red-zone-off.v1 report as JSON.
+    RedZoneOff {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
+        preset: Preset,
+        #[arg(long)]
+        telemetry: Option<PathBuf>,
+    },
+    /// Print the multi-format FashionCraft Lite Viewer bundle manifest as JSON.
+    ViewerManifest {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
+        preset: Preset,
+        #[arg(long, value_enum, default_value_t = Backend::FashionCraftVbd)]
+        backend: Backend,
     },
     /// Serve the 5-tool index-free Atelier MCP dispatcher over JSON-RPC 2.0 stdio.
     Mcp {
         /// Optional path to a company-only fabric/naming plugin JSON (disabled by default).
         #[arg(long)]
         company_plugin: Option<PathBuf>,
+        /// Optional directory for persistent compiled plans across MCP sessions.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -80,10 +161,10 @@ enum Preset {
 impl Preset {
     fn template(self) -> Result<GarmentTemplate, String> {
         match self {
-            Self::Tshirt => presets::tshirt(&Default::default(), SUBDIVISIONS),
-            Self::Skirt => presets::skirt(&Default::default(), SUBDIVISIONS),
-            Self::Dress => presets::dress(&Default::default(), SUBDIVISIONS),
-            Self::Shirt => presets::shirt(&Default::default(), SUBDIVISIONS),
+            Self::Tshirt => presets::tshirt(&Default::default(), DEFAULT_SUBDIVISIONS),
+            Self::Skirt => presets::skirt(&Default::default(), DEFAULT_SUBDIVISIONS),
+            Self::Dress => presets::dress(&Default::default(), DEFAULT_SUBDIVISIONS),
+            Self::Shirt => presets::shirt(&Default::default(), DEFAULT_SUBDIVISIONS),
         }
     }
 }
@@ -115,6 +196,54 @@ impl Backend {
     }
 }
 
+#[derive(Deserialize)]
+struct SuppliedStateFile {
+    positions_m: Vec<[f64; 3]>,
+    #[serde(default)]
+    velocities_m_per_s: Option<Vec<[f64; 3]>>,
+    #[serde(default)]
+    time_s: Option<f64>,
+    #[serde(default)]
+    pressure_pa: Option<Vec<f64>>,
+}
+
+fn load_or_preset(input: Option<&Path>, preset: Preset) -> Result<GarmentTemplate, String> {
+    match input {
+        Some(path) => load_template_from_path(path, None),
+        None => preset.template(),
+    }
+}
+
+fn resolve_avatar(
+    avatar_name: &str,
+    avatar_obj: Option<&Path>,
+    pose_id: Option<&str>,
+) -> Result<Option<MeshCollider>, String> {
+    let surface = if let Some(path) = avatar_obj {
+        Some(SurfaceMesh::load_obj(path)?)
+    } else if avatar_name == "none" {
+        None
+    } else if avatar_name == "mannequin" {
+        Some(SurfaceMesh::parse_obj(MANNEQUIN)?)
+    } else {
+        let preset = atelier_avatars::avatar_preset(avatar_name)
+            .ok_or_else(|| format!("Unknown avatar preset '{avatar_name}'"))?;
+        let posture = match pose_id {
+            Some(pid) => Some(
+                atelier_avatars::posture_by_id(pid)
+                    .ok_or_else(|| format!("Unknown posture '{pid}'"))?
+                    .id,
+            ),
+            None => None,
+        };
+        let (surf, _) = preset.build_posed_surface(posture)?;
+        Some(surf)
+    };
+    surface
+        .map(|s| MeshCollider::new(Arc::new(s), 500_000.0))
+        .transpose()
+}
+
 fn print_json(value: &impl Serialize) -> Result<(), String> {
     use io::Write;
     let mut stdout = io::stdout().lock();
@@ -122,24 +251,48 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
     writeln!(stdout).map_err(|e| e.to_string())
 }
 
+fn rms_free_speed(garment: &CompiledGarment, state: &State) -> f64 {
+    let mut sum_sq = 0.0;
+    let mut count = 0usize;
+    for (i, v) in state.v.iter().enumerate() {
+        if garment.mesh.pins[i].is_none() && !garment.inert[i] {
+            sum_sq += v.length_squared();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt()
+    }
+}
+
 fn vbd_preview(
     garment: Arc<CompiledGarment>,
-    avatar: &SurfaceMesh,
+    avatar: Option<&SurfaceMesh>,
     state: &mut State,
     settings: &VbdSettings,
+    steps: usize,
+    settle_rms: Option<f64>,
 ) -> FitMapsFrame {
     let mut steps_accepted = 0;
-    let run = || -> Result<(), String> {
-        let mut solver = VbdSolver::new(garment, Some(avatar), state)?;
-        for _ in 0..PREVIEW_STEPS {
+    let mut run = || -> Result<(), String> {
+        let mut solver = VbdSolver::new(garment.clone(), avatar, state)?;
+        for step_idx in 0..steps {
             solver.step(state, settings, None)?;
             steps_accepted += 1;
+            if let Some(threshold) = settle_rms
+                && step_idx + 1 >= 10
+                && rms_free_speed(&garment, state) <= threshold
+            {
+                break;
+            }
         }
         Ok(())
     };
     let stop_reason = run().err();
     FitMapsFrame::VbdPreview {
-        steps_requested: PREVIEW_STEPS,
+        steps_requested: steps,
         steps_accepted,
         dt_s: settings.dt,
         iterations: settings.iterations,
@@ -147,44 +300,106 @@ fn vbd_preview(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_maps(
     out_dir: &Path,
-    template: &GarmentTemplate,
+    mut template: GarmentTemplate,
     backend: SolverBackend,
+    particle_distance_mm: Option<f64>,
+    steps: usize,
+    settle_rms: Option<f64>,
+    avatar_name: &str,
+    avatar_obj: Option<&Path>,
+    pose_id: Option<&str>,
+    threads: usize,
+    supplied_state_path: Option<&Path>,
 ) -> Result<(), String> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build_global()
-        .map_err(|e| e.to_string())?;
+    let num_threads = threads.max(1);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build_global();
+    if let Some(pd_mm) = particle_distance_mm {
+        apply_particle_distance_mm(&mut template, pd_mm)?;
+    }
     let garment = Arc::new(template.compile()?);
-    let avatar = MeshCollider::new(Arc::new(SurfaceMesh::parse_obj(MANNEQUIN)?), 500_000.)?;
+    let avatar = resolve_avatar(avatar_name, avatar_obj, pose_id)?;
     let mut state = garment.initial_state.clone();
-    let settings = VbdSettings {
-        dt: 1. / 60.,
-        ..VbdSettings::default()
-    };
-    let (frame, pressure) = if backend == SolverBackend::FashionCraftVbd {
-        let frame = vbd_preview(garment.clone(), &avatar.surface, &mut state, &settings);
-        (frame, FitMapsPressure::FashionCraftOgc(&settings.contact))
+    let effective_pd = particle_distance_mm.unwrap_or(50.0);
+    let settings = recommended_vbd_settings(effective_pd);
+
+    let mut external_pressure_vec: Option<Vec<f64>> = None;
+    let frame = if let Some(path) = supplied_state_path {
+        let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let sup: SuppliedStateFile =
+            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        if sup.positions_m.len() != state.x.len() {
+            return Err(format!(
+                "Supplied state has {} vertices, expected {}",
+                sup.positions_m.len(),
+                state.x.len()
+            ));
+        }
+        state.x = sup
+            .positions_m
+            .into_iter()
+            .map(DVec3::from_array)
+            .collect();
+        if let Some(vels) = sup.velocities_m_per_s {
+            if vels.len() != state.v.len() {
+                return Err("Supplied velocity length mismatch".into());
+            }
+            state.v = vels.into_iter().map(DVec3::from_array).collect();
+        } else {
+            state.v.fill(DVec3::ZERO);
+        }
+        if let Some(t) = sup.time_s {
+            state.time = t;
+        }
+        external_pressure_vec = sup.pressure_pa;
+        FitMapsFrame::SuppliedState
+    } else if backend == SolverBackend::FashionCraftVbd {
+        vbd_preview(
+            garment.clone(),
+            avatar.as_ref().map(|a| a.surface.as_ref()),
+            &mut state,
+            &settings,
+            steps,
+            settle_rms,
+        )
     } else {
-        (FitMapsFrame::InitialPlacement, FitMapsPressure::Unavailable)
+        FitMapsFrame::InitialPlacement
     };
+
+    let pressure = if let Some(ref pa) = external_pressure_vec {
+        FitMapsPressure::VertexPa(pa)
+    } else if backend == SolverBackend::FashionCraftVbd && avatar.is_some() {
+        FitMapsPressure::FashionCraftOgc(&settings.contact)
+    } else {
+        FitMapsPressure::Unavailable
+    };
+
     let telemetry = atelier_fit_maps::write_fit_maps(
         out_dir,
         FitMapsInput {
-            template,
+            template: &template,
             garment: &garment,
             state: &state,
-            avatar: Some(&avatar),
+            avatar: avatar.as_ref(),
             backend,
             frame,
             pressure,
         },
     )?;
-    print_json(&serde_json::json!({
+    print_json(&json!({
         "backend": telemetry.backend,
+        "particle_distance_mm": effective_pd,
+        "vertex_count": garment.mesh.uv.len(),
+        "triangle_count": garment.mesh.triangles.len(),
+        "avatar": avatar_obj.map(|p| p.display().to_string()).unwrap_or_else(|| avatar_name.to_owned()),
+        "pose": pose_id,
         "frame": telemetry.frame,
         "time_s": telemetry.time_s,
+        "settled_rms_speed": telemetry.totals.settled_rms_speed,
         "image_count": telemetry.images.len() + 1,
         "telemetry": out_dir.join(atelier_fit_maps::TELEMETRY_FILE),
         "contact_sheet": out_dir.join(&telemetry.contact_sheet.file),
@@ -193,24 +408,164 @@ fn fit_maps(
 
 fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::SeamGraph { preset } => print_json(&export_seam_edge_graph(&preset.template()?)),
-        Command::Drc { preset } => print_json(&run_2d_drc_gate(&preset.template()?, None)),
+        Command::SeamGraph { input, preset } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            print_json(&export_seam_edge_graph(&tpl))
+        }
+        Command::Drc { input, preset } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            print_json(&run_2d_drc_gate(&tpl, None))
+        }
         Command::FitMaps {
             out_dir,
+            input,
             preset,
             backend,
-        } => fit_maps(&out_dir, &preset.template()?, backend.solver()),
-        Command::SolverHandoff { backend, preset } => print_json(&export_solver_handoff(
-            &preset.template()?,
-            backend.solver(),
-            backend.target_device(),
-            100. / f64::from(2_u32.pow(SUBDIVISIONS)),
-        )),
-        Command::Mcp { company_plugin } => {
-            let mut mcp = match company_plugin {
-                Some(path) => AtelierMcp::new(CompanyPluginConfig::load_from_path(&path)?),
-                None => AtelierMcp::from_env()?,
+            particle_distance_mm,
+            steps,
+            settle_rms,
+            avatar,
+            avatar_obj,
+            pose,
+            threads,
+            supplied_state,
+        } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            fit_maps(
+                &out_dir,
+                tpl,
+                backend.solver(),
+                particle_distance_mm,
+                steps,
+                settle_rms,
+                &avatar,
+                avatar_obj.as_deref(),
+                pose.as_deref(),
+                threads,
+                supplied_state.as_deref(),
+            )
+        }
+        Command::SolverHandoff {
+            backend,
+            input,
+            preset,
+            particle_distance_mm,
+        } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            print_json(&export_solver_handoff(
+                &tpl,
+                backend.solver(),
+                backend.target_device(),
+                particle_distance_mm,
+            ))
+        }
+        Command::Avatars { preset, pose } => {
+            if let Some(id) = preset {
+                let p = atelier_avatars::avatar_preset(&id)
+                    .ok_or_else(|| format!("Unknown Asian avatar preset '{id}'"))?;
+                let posture = match pose.as_deref() {
+                    Some(pid) => Some(
+                        atelier_avatars::posture_by_id(pid)
+                            .ok_or_else(|| format!("Unknown posture '{pid}'"))?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let (surface, joints) = p.build_posed_surface(posture)?;
+                let measured = p.measured_body_summary(&surface, &joints)?;
+                print_json(&json!({
+                    "preset": p,
+                    "pose": pose,
+                    "measured": measured,
+                }))
+            } else {
+                print_json(&json!({
+                    "presets": ASIAN_FEMALE_PRESETS,
+                    "postures": atelier_avatars::ten_posture_suite()
+                        .iter()
+                        .map(|p| json!({
+                            "id": p.id.as_str(),
+                            "diagnostic_focus": p.diagnostic_focus,
+                            "bone_count": p.pose.0.len(),
+                        }))
+                        .collect::<Vec<_>>(),
+                }))
+            }
+        }
+        Command::Techpack { input, preset, out } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            let tp = OpenTechPackExport::from_template(&tpl)?;
+            if let Some(path) = out {
+                let bytes = serde_json::to_vec_pretty(&tp).map_err(|e| e.to_string())?;
+                fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                print_json(&json!({
+                    "out": path,
+                    "sha256": tp.provenance.sha256,
+                    "pieces": tp.pieces.len(),
+                    "pom_count": tp.pom_measurements.len(),
+                    "colorways": tp.colorways.len(),
+                }))
+            } else {
+                print_json(&tp)
+            }
+        }
+        Command::RedZoneOff {
+            input,
+            preset,
+            telemetry,
+        } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            let check_val = match telemetry {
+                Some(path) => {
+                    let raw = fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    let v: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    Some(if v.get("totals").is_some() {
+                        json!({
+                            "simulated": true,
+                            "settling": {
+                                "settled": v["totals"]["settled_rms_speed"]
+                                    .as_f64()
+                                    .is_some_and(|s| s < 0.05)
+                            },
+                            "problems": v["totals"]["visual_artifacts"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                        })
+                    } else {
+                        v
+                    })
+                }
+                None => None,
             };
+            print_json(&build_red_zone_off_report(&tpl, check_val.as_ref()))
+        }
+        Command::ViewerManifest {
+            input,
+            preset,
+            backend,
+        } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            print_json(&export_lite_viewer_manifest(&tpl, backend.solver()))
+        }
+        Command::Mcp {
+            company_plugin,
+            state_dir,
+        } => {
+            let plugin = match company_plugin {
+                Some(path) => CompanyPluginConfig::load_from_path(&path)?,
+                None => CompanyPluginConfig::load_from_env(
+                    fashioncraft::atelier_plugins::COMPANY_PLUGIN_ENV,
+                )?,
+            };
+            let resolved_state = state_dir.or_else(|| {
+                std::env::var_os(fashioncraft::atelier_mcp::MCP_STATE_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+            let mut mcp = AtelierMcp::with_state_dir(plugin, resolved_state)?;
             let stdin = io::stdin();
             let stdout = io::stdout();
             mcp.serve(stdin.lock(), stdout.lock())

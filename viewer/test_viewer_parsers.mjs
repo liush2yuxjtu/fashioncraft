@@ -335,6 +335,28 @@ test("detectAndParseBundle detects .fcraft, .dxf, .obj, .glb, .zprj, .sproj, and
   assert.equal(zprjRes.magicValid, true);
   assert.equal(zprjRes.metadata.entryCount, 1);
 
+  // 4b. Real CLO3D 2026.1 native binary .zprj and .zpac headers (observed on Boat VM)
+  const realCloZprj = Buffer.from(
+    "205a50524a20202020202020434c4f200c000000da000000f2000000f8040100",
+    "hex"
+  );
+  const realZprjRes = detectAndParseBundle("fit_baseline.zprj", realCloZprj);
+  assert.equal(realZprjRes.format, "zprj");
+  assert.equal(realZprjRes.supported, true);
+  assert.equal(realZprjRes.magicValid, true);
+  assert.equal(realZprjRes.container, "clo_binary");
+  assert.equal(realZprjRes.metadata.requiresBridgeUnpack, true);
+
+  const realCloZpac = Buffer.from(
+    "205a50414320202020202020434c4f2009000000d3000000eb00000081080000",
+    "hex"
+  );
+  const realZpacRes = detectAndParseBundle("SkinSuit.zpac", realCloZpac);
+  assert.equal(realZpacRes.format, "zprj");
+  assert.equal(realZpacRes.supported, true);
+  assert.equal(realZpacRes.magicValid, true);
+  assert.equal(realZpacRes.container, "clo_binary");
+
   // 5. .sproj (Style3D ZIP magic)
   const sprojHeader = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
   const sprojRes = detectAndParseBundle("studio_coat.sproj", sprojHeader);

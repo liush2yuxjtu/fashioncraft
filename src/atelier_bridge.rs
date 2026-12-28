@@ -10,15 +10,19 @@
 //! - F6: Minimal 5-tool MCP profile (`<= 5` tools, `0` raw vertex/point indices exposed).
 
 use crate::{
-    agent_check, authoring,
+    agent_check, authoring, pattern_import,
     garment::{
         GarmentTemplate,
+        meshing::MeshingSettings,
         seam::{BoundaryRef, SeamSpec, Side},
         template::{Panel, canonical_sha256},
     },
+    vbd::{self, VbdSettings},
 };
+use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{fs::File, io::BufReader, path::Path};
 
 pub const GCG_CONTRACT: &str = "garment_construction_graph";
 pub const GCG_SCHEMA_VERSION: &str = "1.0.0";
@@ -595,6 +599,143 @@ pub fn export_lite_viewer_manifest(
     }
 }
 
+/// Apply a target particle distance in millimetres (3.0..=500.0 mm) across every panel,
+/// automatically raising the per-panel Delaunay vertex budget to 100_000 for dense meshes (<= 15 mm)
+/// so 5 mm production-density garments compile cleanly without hitting the 20_000 preview cap.
+pub fn apply_particle_distance_mm(
+    template: &mut GarmentTemplate,
+    particle_distance_mm: f64,
+) -> Result<(), String> {
+    if !particle_distance_mm.is_finite() || !(3.0..=500.0).contains(&particle_distance_mm) {
+        return Err("particle_distance_mm must be finite and between 3.0 and 500.0 mm".into());
+    }
+    let target_edge_m = particle_distance_mm / 1000.0;
+    let budget = if particle_distance_mm <= 15.0 {
+        100_000
+    } else {
+        20_000
+    };
+    for panel in &mut template.panels {
+        if let Some(poly) = panel.polygon.as_mut() {
+            let mut settings = poly.meshing.clone().unwrap_or_default();
+            settings.target_edge_m = target_edge_m;
+            if settings.max_vertices < budget {
+                settings.max_vertices = budget;
+            }
+            settings.validate()?;
+            poly.meshing = Some(settings);
+        } else {
+            let nx = ((panel.pattern.width / target_edge_m).round() as usize).clamp(2, 256);
+            let ny = ((panel.pattern.height / target_edge_m).round() as usize).clamp(2, 256);
+            panel.pattern.nx = nx;
+            panel.pattern.ny = ny;
+        }
+    }
+    Ok(())
+}
+
+/// Recommended CPU VBD settings calibrated for the requested particle distance.
+/// Dense meshes (<= 15 mm) use FashionCraft's Accurate time step (1/120 s, 32 iterations)
+/// and editor friction so seams stay closed instead of exploding under coarse-step stiffness.
+pub fn recommended_vbd_settings(particle_distance_mm: f64) -> VbdSettings {
+    if particle_distance_mm <= 15.0 {
+        VbdSettings {
+            dt: 1.0 / 120.0,
+            iterations: 32,
+            friction: vbd::EDITOR_FRICTION,
+            max_substeps: vbd::DEFAULT_MAX_SUBSTEPS,
+            ..VbdSettings::default()
+        }
+    } else {
+        VbdSettings {
+            dt: 1.0 / 60.0,
+            iterations: 16,
+            friction: vbd::EDITOR_FRICTION,
+            ..VbdSettings::default()
+        }
+    }
+}
+
+/// Load a garment template from `garment_json`, native `.fcraft`, or ASCII AAMA/ASTM `.dxf`.
+pub fn load_template_from_path(
+    path: &Path,
+    explicit_format: Option<&str>,
+) -> Result<GarmentTemplate, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let format = explicit_format.unwrap_or(match ext.as_str() {
+        "fcraft" => "fcraft",
+        "dxf" => "dxf_astm",
+        _ => "garment_json",
+    });
+    match format {
+        "garment_json" => {
+            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_reader(BufReader::new(file))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        }
+        "fcraft" => {
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            Ok(crate::fcraft::open_in(path, scratch.path())?
+                .project
+                .template)
+        }
+        "dxf_astm" | "dxf" => {
+            let source = pattern_import::Source::load(path)?;
+            let drawing = source.inspect(Default::default())?;
+            let mut valid_indices: Vec<usize> = drawing
+                .paths
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| pattern_import::contour_issue(p).is_none().then_some(i))
+                .collect();
+            if valid_indices.is_empty() {
+                return Err("DXF contains no valid closed outer contours".into());
+            }
+            // Prefer cut contours (layer 1 / CUT) when mixed with internal/sew outlines to avoid nesting conflicts.
+            let cut_indices: Vec<usize> = valid_indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let layer = drawing.paths[i].layer.trim().to_ascii_uppercase();
+                    layer == "1" || layer == "CUT" || layer == "BOUNDARY"
+                })
+                .collect();
+            if !cut_indices.is_empty() {
+                valid_indices = cut_indices;
+            }
+            let mut base = crate::garment::presets::basic(crate::garment::presets::GarmentKind::Tshirt, 1);
+            base.panels.clear();
+            base.seams.clear();
+            base.name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("DXF Import")
+                .to_owned();
+            let fabric_id = base
+                .fabrics
+                .first()
+                .map(|f| f.id.clone())
+                .ok_or("Default fabric missing")?;
+            let edit = pattern_import::prepare(
+                &base,
+                &drawing,
+                &valid_indices,
+                &fabric_id,
+                MeshingSettings::default(),
+                DVec3::new(0.0, 1.15, 0.2),
+            )?;
+            Ok(edit.template)
+        }
+        other => Err(format!(
+            "Unsupported template format '{other}'; expected garment_json, fcraft, or dxf_astm"
+        )),
+    }
+}
+
 /// F6: Minimal 5-tool MCP profile exposing zero raw vertex/point indices.
 /// Delegates directly to `atelier_mcp::tool_catalog()` as the single source of truth.
 pub fn minimal_mcp_profile() -> Value {
@@ -733,5 +874,18 @@ mod tests {
         let serialized = serde_json::to_string(&profile).unwrap();
         assert!(!serialized.contains("point_index"));
         assert!(!serialized.contains("vertex_id"));
+    }
+
+    #[test]
+    fn f1_five_mm_particle_distance_sets_budget_and_compiles_tshirt() {
+        let mut tpl = presets::tshirt(&Default::default(), 1).unwrap();
+        apply_particle_distance_mm(&mut tpl, 5.0).unwrap();
+        let compiled = tpl.compile().expect("5 mm tshirt must compile cleanly");
+        assert!(compiled.mesh.uv.len() > 20_000, "5 mm tshirt should exceed old 20k cap");
+        assert!(compiled.mesh.triangles.len() > 40_000);
+        let vbd = recommended_vbd_settings(5.0);
+        assert_eq!(vbd.iterations, 32);
+        assert!((vbd.dt - 1.0 / 120.0).abs() < 1e-12);
+        assert!(vbd.friction > 0.0);
     }
 }

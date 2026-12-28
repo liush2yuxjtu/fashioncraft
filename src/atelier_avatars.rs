@@ -126,6 +126,12 @@ pub fn avatar_preset(id: &str) -> Option<&'static AvatarPreset> {
     ASIAN_FEMALE_PRESETS.iter().find(|preset| preset.id == id)
 }
 
+pub fn posture_by_id(id: &str) -> Option<TryOnPosture> {
+    ten_posture_suite()
+        .into_iter()
+        .find(|p| p.id.as_str() == id)
+}
+
 impl AvatarPreset {
     /// The six native reshape targets in metres. Shoulder width and back waist
     /// length are reference dimensions. The reshaper uses torso sections for
@@ -160,6 +166,72 @@ impl AvatarPreset {
         let targets = MacroTargets::bundled()?;
         let made = targets.make(&self.to_macro_body(targets)?)?;
         avatar_shape::reshape(&made.surface, &made.joints, &self.to_body_measurements())
+    }
+
+    /// Build a posed Asian dress-form surface mesh grounded to `y = 0.0` for cloth simulation.
+    pub fn build_posed_surface(
+        &self,
+        posture: Option<PostureId>,
+    ) -> Result<(SurfaceMesh, BTreeMap<String, DVec3>), String> {
+        let (mut surface, mut joints) = self.make_body()?;
+        if let Some(id) = posture {
+            let suite = ten_posture_suite();
+            let entry = suite
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("Unknown posture id: {}", id.as_str()))?;
+            let rig = crate::avatar_rig::Rig::new(&joints, &surface)?;
+            let transforms = rig.transforms(|bone| entry.pose.rotation(bone));
+            surface = rig.skin(&surface, &transforms);
+            let posed_bones = rig.posed_bones(&entry.pose);
+            for (name, pos) in &mut joints {
+                if let Some(idx) = rig.bone(name) {
+                    *pos = posed_bones[idx].0;
+                }
+            }
+        }
+        // Ground lowest mesh vertex to y = 0.0 so seated and stride poses never sink or float.
+        let min_y = surface
+            .vertices
+            .iter()
+            .map(|v| v.y)
+            .fold(f64::INFINITY, f64::min);
+        if min_y.is_finite() && min_y.abs() > 1e-6 {
+            for v in &mut surface.vertices {
+                v.y -= min_y;
+            }
+            for pos in joints.values_mut() {
+                pos.y -= min_y;
+            }
+        }
+        Ok((surface, joints))
+    }
+
+    /// Measure the reshaped 3D surface mesh and return real measured dimensions alongside
+    /// reference-only tailoring values.
+    pub fn measured_body_summary(
+        &self,
+        surface: &SurfaceMesh,
+        joints: &BTreeMap<String, DVec3>,
+    ) -> Result<serde_json::Value, String> {
+        let m = avatar_shape::measure(surface, joints)?;
+        Ok(serde_json::json!({
+            "preset_id": self.id,
+            "measured_3d_cm": {
+                "stature_cm": (m.height_m * 100.0 * 100.0).round() / 100.0,
+                "bust_cm": (m.bust_m * 100.0 * 100.0).round() / 100.0,
+                "waist_cm": (m.waist_m * 100.0 * 100.0).round() / 100.0,
+                "hip_cm": (m.hip_m * 100.0 * 100.0).round() / 100.0,
+                "arm_length_cm": (m.arm_m * 100.0 * 100.0).round() / 100.0,
+                "inseam_cm": (m.inseam_m * 100.0 * 100.0).round() / 100.0,
+            },
+            "reference_only_cm": {
+                "shoulder_width_cm": self.shoulder_width_cm,
+                "back_waist_length_cm": self.back_waist_length_cm,
+            },
+            "vertex_count": surface.vertices.len(),
+            "triangle_count": surface.triangles.len(),
+        }))
     }
 
     /// Seed a draft measurement document in the preset's neutral frame.
@@ -692,5 +764,23 @@ mod tests {
         transition.validate().unwrap();
         let roll = transition.0["upperarm01.L"][2];
         assert!(roll > 0.0 && roll < 50.0);
+    }
+
+    #[test]
+    fn build_posed_surface_grounds_seated_avatar_and_measures_3d_body() {
+        let preset = avatar_preset("gbt_1335_165_88a").unwrap();
+        let (rest, rest_joints) = preset.build_posed_surface(None).unwrap();
+        let summary = preset.measured_body_summary(&rest, &rest_joints).unwrap();
+        assert!((summary["measured_3d_cm"]["stature_cm"].as_f64().unwrap() - 165.0).abs() < 1.0);
+        let (seated, _) = preset
+            .build_posed_surface(Some(PostureId::Seated90Deg))
+            .unwrap();
+        let min_y = seated
+            .vertices
+            .iter()
+            .map(|v| v.y)
+            .fold(f64::INFINITY, f64::min);
+        assert!(min_y.abs() < 1e-4, "seated avatar should be floor-grounded, got min_y={min_y}");
+        assert!(posture_by_id("seated_90deg").is_some());
     }
 }

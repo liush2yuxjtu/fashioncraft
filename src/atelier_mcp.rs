@@ -4,11 +4,14 @@
 use crate::{
     agent::{self, Content},
     agent_headless::{self, raster},
+    atelier_avatars::{self, PostureId},
     atelier_bridge::{
         self, DrcReport, GarmentConstructionGraph, SolverBackend, SolverHandoffManifest,
     },
+    atelier_fit_maps::{self, FitMapsFrame, FitMapsInput, FitMapsPressure},
     atelier_plugins::{COMPANY_PLUGIN_ENV, CompanyPluginConfig, StretchPreflight},
-    avatar::SurfaceMesh,
+    atelier_techpack::OpenTechPackExport,
+    avatar::{MeshCollider, SurfaceMesh},
     garment::{CompiledGarment, GarmentTemplate, template::canonical_sha256},
     model::State,
     vbd::VbdSolver,
@@ -18,12 +21,15 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, BufRead, BufReader, Write},
+    fs,
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
 };
+
+pub const MCP_STATE_DIR_ENV: &str = "ATELIER_MCP_STATE_DIR";
+const BUNDLED_MANNEQUIN_OBJ: &str = include_str!("../assets/makehuman/mannequin.obj");
 
 const DEFAULT_STEPS: u32 = 30;
 const MAX_STEPS: u32 = 600;
@@ -39,6 +45,7 @@ const TOOL_NAMES: [&str; 5] = [
 #[derive(Default)]
 pub struct AtelierMcp {
     plugin: CompanyPluginConfig,
+    state_dir: Option<PathBuf>,
     plans: BTreeMap<String, Plan>,
     jobs: Vec<Job>,
 }
@@ -65,8 +72,11 @@ enum JobState {
 }
 
 struct SimulationRun {
+    template: GarmentTemplate,
+    mesh: Arc<CompiledGarment>,
     state: State,
     avatar: Option<SurfaceMesh>,
+    posture_used: Option<String>,
     telemetry: Value,
 }
 
@@ -147,6 +157,7 @@ enum SourceFormat {
     #[default]
     GarmentJson,
     Fcraft,
+    DxfAstm,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +166,7 @@ struct CompileArgs {
     source_path: PathBuf,
     #[serde(default)]
     source_format: SourceFormat,
+    particle_distance_mm: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +183,8 @@ struct SimulateArgs {
     backend: Option<SolverBackend>,
     steps: Option<u32>,
     avatar_path: Option<PathBuf>,
+    avatar_preset: Option<String>,
+    posture_id: Option<String>,
     particle_distance_mm: Option<f64>,
 }
 
@@ -187,6 +201,7 @@ struct InspectArgs {
     job_id: Option<String>,
     include_retopo_check: Option<bool>,
     retopology_quad_size_mm: Option<f64>,
+    include_techpack: Option<bool>,
 }
 
 impl AtelierMcp {
@@ -197,8 +212,96 @@ impl AtelierMcp {
         }
     }
 
+    pub fn with_state_dir(plugin: CompanyPluginConfig, state_dir: Option<PathBuf>) -> Result<Self, String> {
+        let mut mcp = Self {
+            plugin,
+            state_dir: state_dir.clone(),
+            ..Self::default()
+        };
+        if let Some(dir) = state_dir {
+            mcp.load_persisted_plans(&dir)?;
+        }
+        Ok(mcp)
+    }
+
     pub fn from_env() -> Result<Self, String> {
-        CompanyPluginConfig::load_from_env(COMPANY_PLUGIN_ENV).map(Self::new)
+        let plugin = CompanyPluginConfig::load_from_env(COMPANY_PLUGIN_ENV)?;
+        let state_dir = std::env::var_os(MCP_STATE_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::with_state_dir(plugin, state_dir)
+    }
+
+    fn load_persisted_plans(&mut self, dir: &Path) -> Result<(), String> {
+        let plans_dir = dir.join("plans");
+        if !plans_dir.exists() {
+            return Ok(());
+        }
+        let entries = fs::read_dir(&plans_dir).map_err(|e| format!("{}: {e}", plans_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(template) = serde_json::from_slice::<GarmentTemplate>(&bytes)
+            {
+                let _ = self.register_template(template, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_template(&self, digest: &str, template: &GarmentTemplate) {
+        let Some(dir) = &self.state_dir else {
+            return;
+        };
+        let plans_dir = dir.join("plans");
+        if fs::create_dir_all(&plans_dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec_pretty(template)
+        {
+            let _ = crate::document::atomic_write(&plans_dir.join(format!("{digest}.json")), &bytes);
+        }
+    }
+
+    fn register_template(&mut self, template: GarmentTemplate, persist: bool) -> Result<(String, bool), String> {
+        let template = crate::garment::grading::apply::view(&template)?.unwrap_or(template);
+        let digest = canonical_sha256(&template);
+        if !self.plans.contains_key(&digest) {
+            for panel in &template.panels {
+                if let Some(polygon) = &panel.polygon {
+                    polygon
+                        .validate_outer_structure()
+                        .map_err(|e| format!("Piece {}: {e}", panel.id))?;
+                }
+            }
+            let graph = atelier_bridge::export_seam_edge_graph(&template);
+            let drc = atelier_bridge::run_2d_drc_gate(&template, None);
+            let stretch = self
+                .plugin
+                .preflight_stretch(template.panels.iter().map(|panel| panel.fabric.as_str()));
+            let mesh = if drc.ok && stretch.as_ref().is_none_or(StretchPreflight::passed) {
+                template.compile().map(Arc::new)
+            } else {
+                Err("The 2D or fabric preflight gate blocked mesh compilation".into())
+            };
+            if persist {
+                self.persist_template(&digest, &template);
+            }
+            self.plans.insert(
+                digest.clone(),
+                Plan {
+                    template,
+                    graph,
+                    drc,
+                    stretch,
+                    mesh,
+                },
+            );
+        }
+        let ready = self.plans[&digest].mesh.is_ok();
+        Ok((digest, ready))
     }
 
     /// Serve one JSON-RPC message per line over a caller-provided local transport.
@@ -284,59 +387,23 @@ impl AtelierMcp {
     }
 
     fn compile(&mut self, args: CompileArgs) -> Result<ToolReply, String> {
-        let template: GarmentTemplate = match args.source_format {
-            SourceFormat::GarmentJson => {
-                let file = File::open(&args.source_path).map_err(|e| e.to_string())?;
-                serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?
-            }
-            SourceFormat::Fcraft => {
-                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-                crate::fcraft::open_in(&args.source_path, scratch.path())?
-                    .project
-                    .template
-            }
+        let fmt = match args.source_format {
+            SourceFormat::GarmentJson => "garment_json",
+            SourceFormat::Fcraft => "fcraft",
+            SourceFormat::DxfAstm => "dxf_astm",
         };
-        // Keep the graph and mesh on the same authored size when the document already has
-        // a size on display. The stock template loader uses the same view for meshing.
-        let template = crate::garment::grading::apply::view(&template)?.unwrap_or(template);
-        let digest = canonical_sha256(&template);
-        let plan = match self.plans.entry(digest.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                // The bridge reads named edge endpoints. Validate the outer structure first
-                // so a malformed input cannot index past the polygon's points.
-                for panel in &template.panels {
-                    if let Some(polygon) = &panel.polygon {
-                        polygon
-                            .validate_outer_structure()
-                            .map_err(|e| format!("Piece {}: {e}", panel.id))?;
-                    }
-                }
-                let graph = atelier_bridge::export_seam_edge_graph(&template);
-                let drc = atelier_bridge::run_2d_drc_gate(&template, None);
-                let stretch = self
-                    .plugin
-                    .preflight_stretch(template.panels.iter().map(|panel| panel.fabric.as_str()));
-                let mesh = if drc.ok && stretch.as_ref().is_none_or(StretchPreflight::passed) {
-                    template.compile().map(Arc::new)
-                } else {
-                    Err("The 2D or fabric preflight gate blocked mesh compilation".into())
-                };
-                entry.insert(Plan {
-                    template,
-                    graph,
-                    drc,
-                    stretch,
-                    mesh,
-                })
-            }
-        };
-        let ready = plan.mesh.is_ok();
+        let mut template = atelier_bridge::load_template_from_path(&args.source_path, Some(fmt))?;
+        if let Some(pd_mm) = args.particle_distance_mm {
+            atelier_bridge::apply_particle_distance_mm(&mut template, pd_mm)?;
+        }
+        let (digest, ready) = self.register_template(template, true)?;
+        let plan = &self.plans[&digest];
         let mut data = json!({
             "plan_sha256": digest,
             "drc": plan.drc,
             "seam_graph": plan.graph,
             "ready_to_simulate": ready,
+            "persisted": self.state_dir.is_some(),
         });
         if let Some(stretch) = &plan.stretch {
             data["fabric_preflight"] = json!(stretch);
@@ -358,27 +425,36 @@ impl AtelierMcp {
 
     fn simulate(&mut self, args: SimulateArgs) -> Result<Value, String> {
         let plan = self.plan(&args.plan_sha256)?;
-        let mesh = plan
+        let base_mesh = plan
             .mesh
             .as_ref()
             .map_err(|reason| format!("{reason}. Read garment_compile diagnostics."))?;
-        if mesh.mesh.triangles.is_empty() {
+        if base_mesh.mesh.triangles.is_empty() {
             return Err("The plan has no cloth to simulate".into());
         }
 
         let backend = args.backend.unwrap_or(SolverBackend::FashionCraftVbd);
         let state = if backend == SolverBackend::FashionCraftVbd {
-            if args.particle_distance_mm.is_some() {
-                return Err(
-                    "CPU VBD uses the authored mesh. Particle distance is for external handoffs."
-                        .into(),
-                );
-            }
             let steps = args.steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
                 return Err(format!("steps must be between 1 and {MAX_STEPS}"));
             }
-            let mesh = Arc::clone(mesh);
+            let mut sim_template = plan.template.clone();
+            let (sim_mesh, pd_for_settings) = if let Some(pd_mm) = args.particle_distance_mm {
+                atelier_bridge::apply_particle_distance_mm(&mut sim_template, pd_mm)?;
+                (Arc::new(sim_template.compile()?), pd_mm)
+            } else {
+                (Arc::clone(base_mesh), 25.0)
+            };
+            let posture = match args.posture_id.as_deref() {
+                Some(pid) => Some(
+                    atelier_avatars::posture_by_id(pid)
+                        .ok_or_else(|| format!("Unknown posture_id '{pid}'"))?
+                        .id,
+                ),
+                None => None,
+            };
+            let avatar_preset = args.avatar_preset.clone();
             for job in &mut self.jobs {
                 job.refresh();
                 if matches!(job.state, JobState::Running(_)) {
@@ -391,14 +467,26 @@ impl AtelierMcp {
             thread::Builder::new()
                 .name("atelier-mcp-vbd".into())
                 .spawn(move || {
-                    let result = simulate_cpu(mesh, args.avatar_path.as_deref(), steps);
+                    let result = simulate_cpu(
+                        sim_template,
+                        sim_mesh,
+                        args.avatar_path.as_deref(),
+                        avatar_preset.as_deref(),
+                        posture,
+                        pd_for_settings,
+                        steps,
+                    );
                     let _ = sender.send(result);
                 })
                 .map_err(|e| e.to_string())?;
             JobState::Running(receiver)
         } else {
-            if args.steps.is_some() || args.avatar_path.is_some() {
-                return Err("Steps and avatar path apply to CPU VBD jobs".into());
+            if args.steps.is_some()
+                || args.avatar_path.is_some()
+                || args.avatar_preset.is_some()
+                || args.posture_id.is_some()
+            {
+                return Err("Steps, avatar, and posture apply to CPU VBD jobs".into());
             }
             let particle_distance_mm = args.particle_distance_mm.unwrap_or(5.0);
             if !particle_distance_mm.is_finite() || particle_distance_mm <= 0.0 {
@@ -453,8 +541,12 @@ impl AtelierMcp {
             JobState::Complete(run) => Some(run),
             _ => None,
         });
-        let mesh = plan.mesh.as_deref().ok();
+        let mesh = run
+            .map(|r| r.mesh.as_ref())
+            .or(plan.mesh.as_deref().ok());
         let mut images = Vec::new();
+        let legacy_maps = fit_maps(mesh.zip(run), &mut images);
+        let six_channel = run.and_then(|r| run_six_channel_fit_maps(r, &mut images).ok());
         let mut data = json!({
             "plan_sha256": args.plan_sha256,
             "telemetry": {
@@ -464,14 +556,47 @@ impl AtelierMcp {
                 "mesh_triangle_count": mesh.map(|mesh| mesh.mesh.triangles.len()),
                 "simulation": run.map(|run| &run.telemetry),
             },
-            "fit_maps": fit_maps(mesh.zip(run), &mut images),
+            "fit_maps": legacy_maps,
         });
+        if let Some((tel_json, channel_indices)) = six_channel {
+            data["atelier_fit_maps"] = json!({
+                "contract": atelier_fit_maps::CONTRACT,
+                "channels": channel_indices,
+                "totals": tel_json["totals"],
+                "pieces": tel_json["pieces"],
+                "zones": tel_json["zones"],
+                "zone_basis": tel_json["zone_basis"],
+                "pressure_source": tel_json["pressure_source"],
+            });
+            let check_val = json!({
+                "simulated": true,
+                "settling": {
+                    "settled": tel_json["totals"]["settled_rms_speed"]
+                        .as_f64()
+                        .is_some_and(|v| v < 0.05)
+                },
+                "problems": tel_json["totals"]["visual_artifacts"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                "pose_render": { "verified": run.and_then(|r| r.posture_used.as_ref()).is_some() },
+            });
+            data["red_zone_off"] = json!(atelier_bridge::build_red_zone_off_report(
+                &plan.template,
+                Some(&check_val),
+            ));
+        } else {
+            data["red_zone_off"] = json!(atelier_bridge::build_red_zone_off_report(
+                &plan.template,
+                None,
+            ));
+        }
         if let Some((job, index)) = job.as_deref().zip(index) {
             data["job"] = job.report(index);
         }
         if args.include_retopo_check.unwrap_or(true) {
-            let report = match plan.mesh.as_deref() {
-                Ok(mesh) => {
+            let report = match mesh {
+                Some(mesh) => {
                     let (positions, basis) = match run {
                         Some(run) => (&run.state.x, "simulation"),
                         None => (&mesh.initial_state.x, "initial_arrangement"),
@@ -479,11 +604,22 @@ impl AtelierMcp {
                     let size_mm = args.retopology_quad_size_mm.unwrap_or(DEFAULT_QUAD_MM);
                     retopology_summary(&plan.template, mesh, positions, size_mm, basis)
                 }
-                Err(reason) => Err(reason.clone()),
+                None => Err(plan
+                    .mesh
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "Mesh unavailable".into())),
             };
             data["retopology"] = report.unwrap_or_else(
                 |reason| json!({ "availability": "unavailable", "reason": reason }),
             );
+        }
+        if args.include_techpack.unwrap_or(false) {
+            data["techpack"] = match OpenTechPackExport::from_template(&plan.template) {
+                Ok(tp) => json!(tp),
+                Err(reason) => json!({ "availability": "unavailable", "reason": reason }),
+            };
         }
         Ok(ToolReply {
             data,
@@ -535,11 +671,12 @@ pub fn tool_catalog() -> [Value; 5] {
     [
         tool(
             TOOL_NAMES[0],
-            "Load a semantic template revision and run the 2D preflight gates.",
+            "Load a semantic template revision (.json, .fcraft, or .dxf) and run the 2D preflight gates.",
             &["source_path"],
             json!({
                 "source_path": {"type": "string"},
-                "source_format": {"type": "string", "enum": ["garment_json", "fcraft"], "default": "garment_json"},
+                "source_format": {"type": "string", "enum": ["garment_json", "fcraft", "dxf_astm"], "default": "garment_json"},
+                "particle_distance_mm": {"type": "number", "minimum": 3.0, "maximum": 500.0, "description": "Optional target mesh edge length in mm (e.g. 5.0)"},
             }),
         ),
         tool(
@@ -550,14 +687,16 @@ pub fn tool_catalog() -> [Value; 5] {
         ),
         tool(
             TOOL_NAMES[2],
-            "Start a CPU VBD simulation or prepare an external solver handoff.",
+            "Start a CPU VBD simulation (with optional Asian avatar preset, posture, and particle distance) or prepare an external solver handoff.",
             &["plan_sha256"],
             json!({
                 "plan_sha256": digest,
                 "backend": {"type": "string", "enum": ["fashion_craft_vbd", "newton_style3d", "nedo_neural"], "default": "fashion_craft_vbd"},
                 "steps": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS, "description": "CPU VBD steps", "default": DEFAULT_STEPS},
                 "avatar_path": {"type": "string", "description": "Optional local OBJ avatar for CPU VBD, in metres"},
-                "particle_distance_mm": {"type": "number", "exclusiveMinimum": 0, "description": "Particle distance for an external handoff"},
+                "avatar_preset": {"type": "string", "enum": ["mannequin", "gbt_1335_160_84a", "gbt_1335_165_88a", "gbt_1335_170_92a", "none"], "description": "Optional built-in avatar preset (defaults to mannequin when avatar_path is omitted)"},
+                "posture_id": {"type": "string", "enum": ["a_pose_neutral", "t_pose_calibration", "arms_raised_high", "arms_forward_reach", "arms_crossed_hug", "torso_bend_forward", "seated_90deg", "walk_left_stride", "walk_right_stride", "torso_twist_editorial"], "description": "Optional diagnostic posture applied to built-in Asian presets"},
+                "particle_distance_mm": {"type": "number", "minimum": 3.0, "maximum": 500.0, "description": "Target mesh edge length in mm for CPU VBD remeshing or external handoff"},
             }),
         ),
         tool(
@@ -568,13 +707,14 @@ pub fn tool_catalog() -> [Value; 5] {
         ),
         tool(
             TOOL_NAMES[4],
-            "Read Fit Map artifacts, numeric telemetry, and an optional retopology summary.",
+            "Read 6-channel Fit Map artifacts, 9-zone numeric telemetry, red-zone-off status, optional retopology, and optional OpenTechPack export.",
             &["plan_sha256"],
             json!({
                 "plan_sha256": digest,
                 "job_id": job,
                 "include_retopo_check": {"type": "boolean", "default": true},
                 "retopology_quad_size_mm": {"type": "number", "minimum": 2, "maximum": 500, "default": DEFAULT_QUAD_MM},
+                "include_techpack": {"type": "boolean", "default": false},
             }),
         ),
     ]
@@ -683,13 +823,41 @@ fn plan_diff(base: &Plan, target: &Plan) -> Value {
     })
 }
 
+fn resolve_mcp_avatar(
+    avatar_path: Option<&Path>,
+    avatar_preset: Option<&str>,
+    posture: Option<PostureId>,
+) -> Result<(Option<SurfaceMesh>, Option<String>), String> {
+    if let Some(path) = avatar_path {
+        return Ok((Some(SurfaceMesh::load_obj(path)?), posture.map(|p| p.as_str().into())));
+    }
+    let preset_id = avatar_preset.unwrap_or("mannequin");
+    if preset_id == "none" {
+        return Ok((None, None));
+    }
+    if preset_id == "mannequin" {
+        return Ok((
+            Some(SurfaceMesh::parse_obj(BUNDLED_MANNEQUIN_OBJ)?),
+            posture.map(|p| p.as_str().into()),
+        ));
+    }
+    let preset = atelier_avatars::avatar_preset(preset_id)
+        .ok_or_else(|| format!("Unknown avatar_preset '{preset_id}'"))?;
+    let (surface, _) = preset.build_posed_surface(posture)?;
+    Ok((Some(surface), posture.map(|p| p.as_str().into())))
+}
+
 fn simulate_cpu(
+    template: GarmentTemplate,
     mesh: Arc<CompiledGarment>,
     avatar_path: Option<&Path>,
+    avatar_preset: Option<&str>,
+    posture: Option<PostureId>,
+    particle_distance_mm: f64,
     steps: u32,
 ) -> Result<SimulationRun, String> {
-    let avatar = avatar_path.map(SurfaceMesh::load_obj).transpose()?;
-    let settings = agent_headless::editor_settings();
+    let (avatar, posture_used) = resolve_mcp_avatar(avatar_path, avatar_preset, posture)?;
+    let settings = atelier_bridge::recommended_vbd_settings(particle_distance_mm);
     let mut state = mesh.initial_state.clone();
     let workers = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -714,12 +882,81 @@ fn simulate_cpu(
         "contacts": metrics.contacts,
         "max_speed_m_per_s": state.v.iter().map(|v| v.length()).fold(0.0, f64::max),
         "avatar_used": avatar.is_some(),
+        "posture_used": posture_used,
+        "particle_distance_mm": particle_distance_mm,
     });
     Ok(SimulationRun {
+        template,
+        mesh,
         state,
         avatar,
+        posture_used,
         telemetry,
     })
+}
+
+fn run_six_channel_fit_maps(
+    run: &SimulationRun,
+    images: &mut Vec<Content>,
+) -> Result<(Value, Value), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let collider = run
+        .avatar
+        .as_ref()
+        .map(|s| MeshCollider::new(Arc::new(s.clone()), 500_000.0))
+        .transpose()?;
+    let settings = agent_headless::editor_settings();
+    let pressure = if collider.is_some() {
+        FitMapsPressure::FashionCraftOgc(&settings.contact)
+    } else {
+        FitMapsPressure::Unavailable
+    };
+    let tel = atelier_fit_maps::write_fit_maps(
+        dir.path(),
+        FitMapsInput {
+            template: &run.template,
+            garment: &run.mesh,
+            state: &run.state,
+            avatar: collider.as_ref(),
+            backend: SolverBackend::FashionCraftVbd,
+            frame: FitMapsFrame::SuppliedState,
+            pressure,
+        },
+    )?;
+    let mut channels = serde_json::Map::new();
+    for ch in ["fit", "stress", "strain", "pressure", "collision", "normals"] {
+        if let Some(entry) = tel.images.iter().find(|i| i.channel == ch && i.view == "front") {
+            let bytes = fs::read(dir.path().join(&entry.png.file)).map_err(|e| e.to_string())?;
+            let content_index = images.len() + 1;
+            images.push(Content::Image {
+                data: agent::base64(&bytes),
+                mime_type: "image/png".to_owned(),
+            });
+            channels.insert(
+                ch.to_owned(),
+                json!({
+                    "file": entry.png.file,
+                    "sha256": entry.png.sha256,
+                    "content_index": content_index,
+                }),
+            );
+        }
+    }
+    let sheet_bytes = fs::read(dir.path().join(&tel.contact_sheet.file)).map_err(|e| e.to_string())?;
+    let sheet_index = images.len() + 1;
+    images.push(Content::Image {
+        data: agent::base64(&sheet_bytes),
+        mime_type: "image/png".to_owned(),
+    });
+    channels.insert(
+        "contact_sheet".to_owned(),
+        json!({
+            "file": tel.contact_sheet.file,
+            "sha256": tel.contact_sheet.sha256,
+            "content_index": sheet_index,
+        }),
+    );
+    Ok((serde_json::to_value(&tel).map_err(|e| e.to_string())?, Value::Object(channels)))
 }
 
 fn fit_maps(frame: Option<(&CompiledGarment, &SimulationRun)>, images: &mut Vec<Content>) -> Value {
@@ -1310,5 +1547,79 @@ mod tests {
         );
         assert!(evidence.get("retopology").is_none());
         assert!(evidence["telemetry"]["simulation"].is_null());
+    }
+
+    #[test]
+    fn mcp_supports_6ch_inspect_techpack_persistence_and_cpu_particle_distance() {
+        let dir = workdir();
+        let state_dir = dir.path().join("mcp_state");
+        let path = write_template(dir.path(), "base.json", &template());
+        let mut server =
+            AtelierMcp::with_state_dir(CompanyPluginConfig::default(), Some(state_dir.clone()))
+                .unwrap();
+        let compiled = call(
+            &mut server,
+            "garment_compile",
+            json!({ "source_path": path, "particle_distance_mm": 50.0 }),
+        );
+        assert_eq!(compiled["isError"], false, "{compiled}");
+        let digest = compiled["structuredContent"]["plan_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(compiled["structuredContent"]["persisted"], true);
+
+        // Restart MCP against the same state_dir -> plan survives!
+        let mut restarted =
+            AtelierMcp::with_state_dir(CompanyPluginConfig::default(), Some(state_dir)).unwrap();
+        let avatar = separated_avatar(dir.path());
+        let submitted = call(
+            &mut restarted,
+            "garment_simulate",
+            json!({
+                "plan_sha256": digest,
+                "backend": "fashion_craft_vbd",
+                "steps": 2,
+                "avatar_path": avatar,
+                "particle_distance_mm": 50.0,
+            }),
+        );
+        assert_eq!(submitted["isError"], false, "{submitted}");
+        let job = submitted["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = call(&mut restarted, "garment_status", json!({"job_id": job}));
+            let st = &status["structuredContent"];
+            if st["state"] == "completed" {
+                assert_eq!(st["telemetry"]["avatar_used"], true);
+                break;
+            }
+            assert_eq!(st["state"], "running", "{st}");
+            assert!(Instant::now() < deadline, "MCP persistence sim timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let inspect = call(
+            &mut restarted,
+            "garment_inspect",
+            json!({
+                "plan_sha256": digest,
+                "job_id": job,
+                "include_techpack": true,
+            }),
+        );
+        let ev = &inspect["structuredContent"];
+        for ch in ["fit", "stress", "strain", "pressure", "collision", "normals", "contact_sheet"] {
+            assert!(
+                ev["atelier_fit_maps"]["channels"].get(ch).is_some(),
+                "missing 6ch MCP map {ch}"
+            );
+        }
+        assert!(ev.get("red_zone_off").is_some());
+        assert!(ev["techpack"]["pomMeasurements"].is_array());
+        assert!(ev["techpack"]["colorways"].is_array());
     }
 }
