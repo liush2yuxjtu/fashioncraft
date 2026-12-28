@@ -1,0 +1,33 @@
+{
+  "fabrics": [
+    {
+      "sku": "SYN-WOVEN",
+      "name": "Synthetic reference woven",
+      "weave": "woven",
+      "gsm": 150,
+      "warp_stretch_pct": 0,
+      "weft_stretch_pct": 3.5,
+      "stretch_verified": true
+    },
+    {
+      "sku": "SYN-KNIT",
+      "name": "Synthetic reference knit",
+      "weave": "knit",
+      "gsm": 220,
+      "warp_stretch_pct": 20,
+      "weft_stretch_pct": 45,
+      "stretch_verified": true
+    },
+    {
+      "sku": "SYN-MISSING",
+      "name": "Synthetic archived swatch",
+      "weave": "woven",
+      "gsm": 180,
+      "stretch_verified": false
+    }
+  ],
+  "et_prj": {
+    "strip_prefix": "TEST-",
+    "piece_aliases": { "TEST-FRT": "front" }
+  }
+}
