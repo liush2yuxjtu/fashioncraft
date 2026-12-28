@@ -3,6 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use fashioncraft::{
     atelier_bridge::{export_seam_edge_graph, export_solver_handoff, run_2d_drc_gate},
     atelier_fit_maps::{self, FitMapsFrame, FitMapsInput, FitMapsPressure, SolverBackend},
+    atelier_mcp::AtelierMcp,
+    atelier_plugins::CompanyPluginConfig,
     avatar::{MeshCollider, SurfaceMesh},
     garment::{CompiledGarment, GarmentTemplate, presets},
     model::State,
@@ -58,6 +60,12 @@ enum Command {
         backend: Backend,
         #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
         preset: Preset,
+    },
+    /// Serve the 5-tool index-free Atelier MCP dispatcher over JSON-RPC 2.0 stdio.
+    Mcp {
+        /// Optional path to a company-only fabric/naming plugin JSON (disabled by default).
+        #[arg(long)]
+        company_plugin: Option<PathBuf>,
     },
 }
 
@@ -198,6 +206,16 @@ fn run(command: Command) -> Result<(), String> {
             backend.target_device(),
             100. / f64::from(2_u32.pow(SUBDIVISIONS)),
         )),
+        Command::Mcp { company_plugin } => {
+            let mut mcp = match company_plugin {
+                Some(path) => AtelierMcp::new(CompanyPluginConfig::load_from_path(&path)?),
+                None => AtelierMcp::from_env()?,
+            };
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            mcp.serve(stdin.lock(), stdout.lock())
+                .map_err(|e| e.to_string())
+        }
     }
 }
 

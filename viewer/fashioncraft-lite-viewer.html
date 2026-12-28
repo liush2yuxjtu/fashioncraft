@@ -418,6 +418,8 @@
     font-size: 11.5px;
   }
   .verdict-text.warn { color: var(--accent); }
+  .verdict-text.muted { color: var(--muted); }
+  .health-dot.muted { background: var(--muted); }
 
   .seam-list {
     display: flex;
@@ -542,7 +544,7 @@
   </div>
   <div class="actions">
     <label class="top-btn" for="fileInput">导入</label>
-    <input id="fileInput" type="file" accept=".fcraft,.json,.dxf,.obj,.glb,.zprj,.zpac,.sproj" />
+    <input id="fileInput" type="file" multiple accept=".fcraft,.json,.dxf,.obj,.glb,.zprj,.zpac,.sproj,.png" />
     <button class="top-btn" id="swapBtn" type="button">换主窗</button>
     <button class="top-btn" id="exportBtn" type="button">导出</button>
   </div>
@@ -567,6 +569,7 @@
         <button class="cap-btn" type="button" data-fit="strain">应变</button>
         <button class="cap-btn" type="button" data-fit="pressure">压力</button>
         <button class="cap-btn" type="button" data-fit="collision">穿模</button>
+        <button class="cap-btn" type="button" data-fit="normals">法线</button>
         <span class="cap-sep" aria-hidden="true"></span>
         <button class="cap-btn" type="button" id="postureToggleBtn">自然站 ▾</button>
       </div>
@@ -1138,6 +1141,212 @@
     };
   }
 
+  function inflateRaw(src, maxOutputBytes) {
+    var limit = maxOutputBytes || (32 * 1024 * 1024);
+    var bytes = toUint8Array(src);
+    var bytePos = 0, bitBuf = 0, bitCount = 0;
+
+    function needBits(n) {
+      while (bitCount < n) {
+        if (bytePos >= bytes.length) throw new Error("Unexpected EOF in DEFLATE");
+        bitBuf |= bytes[bytePos++] << bitCount;
+        bitCount += 8;
+      }
+    }
+    function readBits(n) {
+      if (n === 0) return 0;
+      needBits(n);
+      var val = bitBuf & ((1 << n) - 1);
+      bitBuf >>>= n;
+      bitCount -= n;
+      return val;
+    }
+    function buildHuffman(lengths) {
+      var maxBits = 0, i;
+      for (i = 0; i < lengths.length; i++) if (lengths[i] > maxBits) maxBits = lengths[i];
+      if (maxBits === 0) return { maxBits: 0, table: new Int32Array(0) };
+      var counts = new Int32Array(maxBits + 1);
+      for (i = 0; i < lengths.length; i++) if (lengths[i] > 0) counts[lengths[i]]++;
+      var nextCode = new Int32Array(maxBits + 1);
+      var code = 0;
+      for (var bits = 1; bits <= maxBits; bits++) {
+        code = (code + counts[bits - 1]) << 1;
+        nextCode[bits] = code;
+      }
+      var tableSize = 1 << maxBits;
+      var table = new Int32Array(tableSize);
+      table.fill(-1);
+      for (var sym = 0; sym < lengths.length; sym++) {
+        var len = lengths[sym];
+        if (len === 0) continue;
+        var c = nextCode[len]++, rev = 0;
+        for (var b = 0; b < len; b++) { rev = (rev << 1) | (c & 1); c >>>= 1; }
+        var entry = (sym << 5) | len;
+        var step = 1 << len;
+        for (var idx = rev; idx < tableSize; idx += step) table[idx] = entry;
+      }
+      return { maxBits: maxBits, table: table };
+    }
+    function decodeSymbol(tree) {
+      var mask = (1 << tree.maxBits) - 1;
+      while (bitCount < tree.maxBits && bytePos < bytes.length) {
+        bitBuf |= bytes[bytePos++] << bitCount;
+        bitCount += 8;
+      }
+      var entry = tree.table[bitBuf & mask];
+      if (entry < 0) throw new Error("Invalid Huffman code");
+      var len = entry & 31;
+      if (len > bitCount) throw new Error("Truncated Huffman symbol");
+      bitBuf >>>= len;
+      bitCount -= len;
+      return entry >>> 5;
+    }
+
+    var fixedLitLens = new Uint8Array(288);
+    var fi;
+    for (fi = 0; fi <= 143; fi++) fixedLitLens[fi] = 8;
+    for (fi = 144; fi <= 255; fi++) fixedLitLens[fi] = 9;
+    for (fi = 256; fi <= 279; fi++) fixedLitLens[fi] = 7;
+    for (fi = 280; fi <= 287; fi++) fixedLitLens[fi] = 8;
+    var fixedDistLens = new Uint8Array(32);
+    fixedDistLens.fill(5);
+    var fixedLitTree = buildHuffman(fixedLitLens);
+    var fixedDistTree = buildHuffman(fixedDistLens);
+
+    var LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    var LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+    var DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    var DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+    var CL_ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+
+    var out = new Uint8Array(Math.max(4096, bytes.length * 3));
+    var outLen = 0;
+    function ensureCap(extra) {
+      var needed = outLen + extra;
+      if (needed > limit) throw new Error("DEFLATE output exceeds limit");
+      if (needed <= out.length) return;
+      var nextCap = out.length * 2;
+      while (nextCap < needed) nextCap *= 2;
+      var grown = new Uint8Array(Math.min(nextCap, limit));
+      grown.set(out.subarray(0, outLen));
+      out = grown;
+    }
+
+    var bfinal = 0;
+    while (!bfinal) {
+      bfinal = readBits(1);
+      var btype = readBits(2);
+      if (btype === 0) {
+        bitBuf = 0; bitCount = 0;
+        if (bytePos + 4 > bytes.length) throw new Error("Truncated stored block");
+        var slen = bytes[bytePos] | (bytes[bytePos + 1] << 8);
+        var snlen = bytes[bytePos + 2] | (bytes[bytePos + 3] << 8);
+        bytePos += 4;
+        if ((slen ^ 0xffff) !== snlen || bytePos + slen > bytes.length) throw new Error("Corrupt stored block");
+        ensureCap(slen);
+        out.set(bytes.subarray(bytePos, bytePos + slen), outLen);
+        outLen += slen;
+        bytePos += slen;
+      } else if (btype === 1 || btype === 2) {
+        var litTree = fixedLitTree, distTree = fixedDistTree;
+        if (btype === 2) {
+          var hlit = readBits(5) + 257;
+          var hdist = readBits(5) + 1;
+          var hclen = readBits(4) + 4;
+          var clLens = new Uint8Array(19);
+          for (var ci = 0; ci < hclen; ci++) clLens[CL_ORDER[ci]] = readBits(3);
+          var clTree = buildHuffman(clLens);
+          var total = hlit + hdist;
+          var codeLens = new Uint8Array(total);
+          var cIdx = 0;
+          while (cIdx < total) {
+            var sym0 = decodeSymbol(clTree);
+            if (sym0 < 16) codeLens[cIdx++] = sym0;
+            else if (sym0 === 16) {
+              var rep0 = readBits(2) + 3, prev0 = codeLens[cIdx - 1];
+              for (var r0 = 0; r0 < rep0 && cIdx < total; r0++) codeLens[cIdx++] = prev0;
+            } else if (sym0 === 17) {
+              var rep1 = readBits(3) + 3;
+              for (var r1 = 0; r1 < rep1 && cIdx < total; r1++) codeLens[cIdx++] = 0;
+            } else {
+              var rep2 = readBits(7) + 11;
+              for (var r2 = 0; r2 < rep2 && cIdx < total; r2++) codeLens[cIdx++] = 0;
+            }
+          }
+          litTree = buildHuffman(codeLens.subarray(0, hlit));
+          distTree = buildHuffman(codeLens.subarray(hlit));
+        }
+        while (true) {
+          var sym = decodeSymbol(litTree);
+          if (sym < 256) {
+            ensureCap(1);
+            out[outLen++] = sym;
+          } else if (sym === 256) {
+            break;
+          } else {
+            var lenIdx = sym - 257;
+            var copyLen = LEN_BASE[lenIdx] + readBits(LEN_EXTRA[lenIdx]);
+            var distSym = decodeSymbol(distTree);
+            var dist = DIST_BASE[distSym] + readBits(DIST_EXTRA[distSym]);
+            if (dist > outLen) throw new Error("DEFLATE distance error");
+            ensureCap(copyLen);
+            for (var dk = 0; dk < copyLen; dk++) {
+              out[outLen] = out[outLen - dist];
+              outLen++;
+            }
+          }
+        }
+      } else {
+        throw new Error("Invalid DEFLATE block");
+      }
+    }
+    return out.subarray(0, outLen);
+  }
+
+  function finalizeMeshObject(format, name, vertices, faces, faceGroups, groups) {
+    var faceNormals = [];
+    for (var fi = 0; fi < faces.length; fi++) {
+      var f = faces[fi];
+      var a = vertices[f[0]], b = vertices[f[1]], c = vertices[f[2]];
+      var ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      var vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+      var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      var len = Math.hypot(nx, ny, nz);
+      faceNormals.push(len > 1e-12 ? [nx / len, ny / len, nz / len] : [0, 0, 1]);
+    }
+    var minX = Infinity, minY = Infinity, minZ = Infinity;
+    var maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (var vi = 0; vi < vertices.length; vi++) {
+      var v = vertices[vi];
+      if (v[0] < minX) minX = v[0];
+      if (v[1] < minY) minY = v[1];
+      if (v[2] < minZ) minZ = v[2];
+      if (v[0] > maxX) maxX = v[0];
+      if (v[1] > maxY) maxY = v[1];
+      if (v[2] > maxZ) maxZ = v[2];
+    }
+    if (!Number.isFinite(minX)) minX = minY = minZ = maxX = maxY = maxZ = 0;
+    return {
+      format: format,
+      name: name || "模型",
+      vertices: vertices,
+      faces: faces,
+      faceNormals: faceNormals,
+      faceGroups: faceGroups || [],
+      groups: groups || ["default"],
+      vertexCount: vertices.length,
+      triangleCount: faces.length,
+      bounds: {
+        min: [minX, minY, minZ],
+        max: [maxX, maxY, maxZ],
+        size: [maxX - minX, maxY - minY, maxZ - minZ],
+        minX: minX, minY: minY, minZ: minZ,
+        maxX: maxX, maxY: maxY, maxZ: maxZ
+      },
+      center: [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
+    };
+  }
+
   function inspectZipContainer(bytes) {
     var magicValid =
       bytes.length >= 4 &&
@@ -1147,8 +1356,26 @@
         (bytes[2] === 0x05 && bytes[3] === 0x06) ||
         (bytes[2] === 0x07 && bytes[3] === 0x08));
     var entries = [];
+    var extractedBytes = {};
     var storedTexts = {};
-    if (!magicValid) return { magicValid: false, entries: entries, storedTexts: storedTexts };
+    if (!magicValid) return { magicValid: false, entries: entries, extractedBytes: extractedBytes, storedTexts: storedTexts };
+
+    function maybeExtract(name, method, compSize, uncompSize, dataStart) {
+      if (uncompSize > 16 * 1024 * 1024) return;
+      var want = name === "mimetype" || name.endsWith(".json") || name === "cache/x.f64" || name === "cache/triangles.u32";
+      if (!want || dataStart + compSize > bytes.length) return;
+      var slice = bytes.subarray(dataStart, dataStart + compSize);
+      var payload = null;
+      if (method === 0) payload = slice;
+      else if (method === 8) {
+        try { payload = inflateRaw(slice, Math.max(uncompSize + 64, 16 * 1024 * 1024)); } catch (_) { payload = null; }
+      }
+      if (!payload) return;
+      extractedBytes[name] = payload;
+      if (name === "mimetype" || name.endsWith(".json")) {
+        storedTexts[name] = textDecoder.decode(payload);
+      }
+    }
 
     var eocdOffset = -1;
     var searchStart = Math.max(0, bytes.length - 65557);
@@ -1166,6 +1393,7 @@
       while (pos + 46 <= end && entries.length < 512) {
         if (bytes[pos] !== 0x50 || bytes[pos + 1] !== 0x4b || bytes[pos + 2] !== 0x01 || bytes[pos + 3] !== 0x02) break;
         var method = readU16LE(bytes, pos + 10);
+        var compSize = readU32LE(bytes, pos + 20);
         var uncompSize = readU32LE(bytes, pos + 24);
         var nameLen = readU16LE(bytes, pos + 28);
         var extraLen = readU16LE(bytes, pos + 30);
@@ -1173,38 +1401,215 @@
         var localOff = readU32LE(bytes, pos + 42);
         var name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
         entries.push({ name: name, compressionMethod: method, uncompressedSize: uncompSize });
-        if (method === 0 && uncompSize <= 262144 && localOff + 30 <= bytes.length) {
+        if (localOff + 30 <= bytes.length) {
           var lName = readU16LE(bytes, localOff + 26);
           var lExtra = readU16LE(bytes, localOff + 28);
-          var dataStart = localOff + 30 + lName + lExtra;
-          if (dataStart + uncompSize <= bytes.length && (name === "mimetype" || name.endsWith(".json"))) {
-            storedTexts[name] = textDecoder.decode(bytes.subarray(dataStart, dataStart + uncompSize));
-          }
+          maybeExtract(name, method, compSize, uncompSize, localOff + 30 + lName + lExtra);
         }
         pos += 46 + nameLen + extraLen + commentLen;
       }
     }
-    return { magicValid: true, entries: entries, storedTexts: storedTexts };
+    return { magicValid: true, entries: entries, extractedBytes: extractedBytes, storedTexts: storedTexts };
+  }
+
+  function buildFcraftParsedPayload(projectDoc, extractedBytes) {
+    var template = (projectDoc && projectDoc.template) || (projectDoc && Array.isArray(projectDoc.panels) ? projectDoc : null);
+    var pattern2d = null;
+    var seamEdges = [];
+    var styleName = (template && template.name) || (projectDoc && projectDoc.name) || null;
+
+    if (template && Array.isArray(template.panels) && template.panels.length > 0) {
+      var rawPieces = [];
+      var cursorX = 0;
+      for (var i = 0; i < template.panels.length; i++) {
+        var panel = template.panels[i];
+        var pid = String(panel.id || ("panel_" + (i + 1)));
+        var pname = String(panel.name || pid);
+        var pts = [];
+        if (panel.polygon && Array.isArray(panel.polygon.points) && panel.polygon.points.length >= 3) {
+          pts = panel.polygon.points.map(function (pt) {
+            return Array.isArray(pt) ? { x: Number(pt[0]) || 0, y: Number(pt[1]) || 0 } : { x: Number(pt.x) || 0, y: Number(pt.y) || 0 };
+          });
+        } else {
+          var pw = Number(panel.pattern && panel.pattern.width) || 0.4;
+          var ph = Number(panel.pattern && panel.pattern.height) || 0.5;
+          pts = [{ x: 0, y: 0 }, { x: pw, y: 0 }, { x: pw, y: ph }, { x: 0, y: ph }];
+        }
+        var b = computePointsBounds(pts);
+        var offsetPts = pts.map(function (p) {
+          return { x: (p.x - b.minX + cursorX) * 1000, y: (p.y - b.minY) * 1000 };
+        });
+        cursorX += Math.max(b.width, 0.12) + 0.08;
+        var pb = computePointsBounds(offsetPts);
+        rawPieces.push({
+          id: pid,
+          name: pname,
+          bounds: pb,
+          center: { x: (pb.minX + pb.maxX) / 2, y: (pb.minY + pb.maxY) / 2 },
+          polylines: [{ type: "POLYLINE", layer: "1", role: "cut", closed: true, points: offsetPts }]
+        });
+      }
+      var gb = mergeBounds(rawPieces.map(function (p) { return p.bounds; }));
+      var svgW = 640, svgH = 420, pad = 34;
+      var spanX = Math.max(gb.width, 1e-6), spanY = Math.max(gb.height, 1e-6);
+      var sc = Math.min((svgW - pad * 2) / spanX, (svgH - pad * 2) / spanY);
+      var offX = (svgW - spanX * sc) / 2, offY = (svgH - spanY * sc) / 2;
+      var mapSvg = function (pt) { return { x: offX + (pt.x - gb.minX) * sc, y: svgH - (offY + (pt.y - gb.minY) * sc) }; };
+      var pieces = rawPieces.map(function (pc) {
+        var d = pointsToSvgPath(pc.polylines[0].points, true, mapSvg);
+        return {
+          id: pc.id,
+          name: pc.name,
+          bounds: pc.bounds,
+          center: pc.center,
+          svgCenter: mapSvg(pc.center),
+          polylines: pc.polylines,
+          svgPolylines: [{ layer: "1", role: "cut", closed: true, d: d }],
+          cutPaths: [d],
+          sewPaths: [],
+          notchPaths: [],
+          grainPaths: [],
+          svgPath: d
+        };
+      });
+      pattern2d = { format: "fcraft", units: "mm", pieceCount: pieces.length, entityCount: pieces.length, layers: ["1"], bounds: gb, svgViewBox: "0 0 640 420", pieces: pieces };
+      if (Array.isArray(template.seams)) {
+        seamEdges = template.seams.map(function (s, idx) {
+          return {
+            id: String(s.id || ("seam_" + (idx + 1))),
+            edge_a: s.a && s.a.panel ? (s.a.panel + "." + (s.a.edge || s.a.side || "edge")) : "edge_a",
+            edge_b: s.b && s.b.panel ? (s.b.panel + "." + (s.b.edge || s.b.side || "edge")) : "edge_b",
+            ease_mm: Number(s.ease_mm || 0)
+          };
+        });
+      }
+    }
+
+    var mesh3d = null;
+    var xBytes = extractedBytes["cache/x.f64"];
+    var triBytes = extractedBytes["cache/triangles.u32"];
+    if (xBytes && triBytes && xBytes.byteLength >= 24 && triBytes.byteLength >= 12) {
+      var xv = new DataView(xBytes.buffer, xBytes.byteOffset, xBytes.byteLength);
+      var tv = new DataView(triBytes.buffer, triBytes.byteOffset, triBytes.byteLength);
+      var vc = Math.floor(xBytes.byteLength / 24);
+      var tc = Math.floor(triBytes.byteLength / 12);
+      var verts = [], tris = [];
+      for (var vi = 0; vi < vc; vi++) {
+        var vx = xv.getFloat64(vi * 24, true), vy = xv.getFloat64(vi * 24 + 8, true), vz = xv.getFloat64(vi * 24 + 16, true);
+        if (Number.isFinite(vx) && Number.isFinite(vy) && Number.isFinite(vz)) verts.push([vx, vy, vz]);
+      }
+      for (var ti = 0; ti < tc; ti++) {
+        var a = tv.getUint32(ti * 12, true), b = tv.getUint32(ti * 12 + 4, true), c = tv.getUint32(ti * 12 + 8, true);
+        if (a < verts.length && b < verts.length && c < verts.length) tris.push([a, b, c]);
+      }
+      if (verts.length >= 3 && tris.length >= 1) {
+        mesh3d = finalizeMeshObject("fcraft", styleName || "fcraft_mesh", verts, tris);
+      }
+    }
+
+    if (!pattern2d && !mesh3d && !template) return null;
+    return { name: styleName || "FCRAFT 样衣", template: template, pattern2d: pattern2d, seamEdges: seamEdges, mesh3d: mesh3d };
   }
 
   function inspectGlbBinary(bytes) {
     var magicValid =
       bytes.length >= 12 &&
       bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46;
-    if (!magicValid) return { magicValid: false, version: null, meshCount: null };
+    if (!magicValid) return { magicValid: false, version: null, meshCount: null, mesh: null };
     var version = readU32LE(bytes, 4);
-    var meshCount = null;
-    if (bytes.length >= 20) {
-      var chunkLen = readU32LE(bytes, 12);
-      var chunkType = readU32LE(bytes, 16);
-      if (chunkType === 0x4e4f534a && 20 + chunkLen <= bytes.length) {
-        try {
-          var doc = JSON.parse(textDecoder.decode(bytes.subarray(20, 20 + chunkLen)).trim());
-          meshCount = Array.isArray(doc.meshes) ? doc.meshes.length : 0;
-        } catch (_) {}
+    var doc = null, binChunk = null;
+    var offset = 12;
+    while (offset + 8 <= bytes.length) {
+      var chunkLen = readU32LE(bytes, offset);
+      var chunkType = readU32LE(bytes, offset + 4);
+      var start = offset + 8, end = start + chunkLen;
+      if (end > bytes.length) break;
+      if (chunkType === 0x4e4f534a && !doc) {
+        try { doc = JSON.parse(textDecoder.decode(bytes.subarray(start, end)).trim()); } catch (_) {}
+      } else if (chunkType === 0x004e4942 && !binChunk) {
+        binChunk = bytes.subarray(start, end);
+      }
+      offset = end;
+    }
+    var meshCount = doc && Array.isArray(doc.meshes) ? doc.meshes.length : 0;
+    var mesh = null;
+    if (doc && binChunk && Array.isArray(doc.meshes) && Array.isArray(doc.accessors) && Array.isArray(doc.bufferViews)) {
+      var view = new DataView(binChunk.buffer, binChunk.byteOffset, binChunk.byteLength);
+      var vertices = [], faces = [], faceGroups = [], groupSet = new Set();
+      function readPos(accIdx) {
+        var acc = doc.accessors[accIdx];
+        if (!acc || acc.componentType !== 5126 || acc.type !== "VEC3" || acc.bufferView == null) return [];
+        var bv = doc.bufferViews[acc.bufferView];
+        if (!bv) return [];
+        var base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+        var stride = bv.byteStride || 12;
+        var out = [];
+        for (var i = 0; i < acc.count; i++) {
+          var off = base + i * stride;
+          if (off + 12 > binChunk.byteLength) break;
+          var x = view.getFloat32(off, true), y = view.getFloat32(off + 4, true), z = view.getFloat32(off + 8, true);
+          out.push(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? [x, y, z] : [0, 0, 0]);
+        }
+        return out;
+      }
+      function readIdx(accIdx) {
+        var acc = doc.accessors[accIdx];
+        if (!acc || acc.bufferView == null) return null;
+        var bv = doc.bufferViews[acc.bufferView];
+        if (!bv) return null;
+        var base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+        var ct = acc.componentType;
+        var elem = ct === 5121 ? 1 : ct === 5123 ? 2 : ct === 5125 ? 4 : 0;
+        if (!elem) return null;
+        var stride = bv.byteStride || elem;
+        var out = [];
+        for (var i = 0; i < acc.count; i++) {
+          var off = base + i * stride;
+          if (off + elem > binChunk.byteLength) break;
+          if (ct === 5121) out.push(view.getUint8(off));
+          else if (ct === 5123) out.push(view.getUint16(off, true));
+          else out.push(view.getUint32(off, true));
+        }
+        return out;
+      }
+      for (var mi = 0; mi < doc.meshes.length; mi++) {
+        var gm = doc.meshes[mi];
+        var gname = gm.name || ("mesh_" + (mi + 1));
+        if (!Array.isArray(gm.primitives)) continue;
+        for (var pi = 0; pi < gm.primitives.length; pi++) {
+          var prim = gm.primitives[pi];
+          if (prim.mode !== undefined && prim.mode !== 4) continue;
+          var posIdx = prim.attributes && prim.attributes.POSITION;
+          if (posIdx == null) continue;
+          var pos = readPos(posIdx);
+          if (pos.length < 3) continue;
+          var baseV = vertices.length;
+          for (var p0 = 0; p0 < pos.length; p0++) vertices.push(pos[p0]);
+          groupSet.add(gname);
+          if (prim.indices != null) {
+            var inds = readIdx(prim.indices);
+            if (inds && inds.length >= 3) {
+              for (var k = 0; k + 2 < inds.length; k += 3) {
+                var a = baseV + inds[k], b = baseV + inds[k + 1], c = baseV + inds[k + 2];
+                if (a < vertices.length && b < vertices.length && c < vertices.length) {
+                  faces.push([a, b, c]);
+                  faceGroups.push(gname);
+                }
+              }
+            }
+          } else {
+            for (var k2 = 0; k2 + 2 < pos.length; k2 += 3) {
+              faces.push([baseV + k2, baseV + k2 + 1, baseV + k2 + 2]);
+              faceGroups.push(gname);
+            }
+          }
+        }
+      }
+      if (vertices.length >= 3 && faces.length >= 1) {
+        mesh = finalizeMeshObject("glb", (doc.meshes[0] && doc.meshes[0].name) || "GLB 模型", vertices, faces, faceGroups, Array.from(groupSet));
       }
     }
-    return { magicValid: true, version: version, meshCount: meshCount };
+    return { magicValid: true, version: version, meshCount: meshCount, mesh: mesh };
   }
 
   function detectAndParseBundle(filename, bytesOrText) {
@@ -1226,7 +1631,16 @@
       try {
         var doc = JSON.parse(toText(bytesOrText));
         var lower = baseName.toLowerCase();
-        if (lower.indexOf("fit_map") >= 0 || doc.fit_maps || doc.channels || (typeof doc.red_zone_count === "number" && doc.stages) || (doc.stress !== undefined && doc.strain !== undefined)) {
+        if (
+          doc.contract === "atelier.fit-maps.v1" ||
+          doc.contract === "lite-viewer.ax.red-zone-off.v1" ||
+          (doc.totals && Array.isArray(doc.images) && doc.contact_sheet) ||
+          lower.indexOf("fit_map") >= 0 ||
+          doc.fit_maps ||
+          doc.channels ||
+          (typeof doc.red_zone_count === "number" && doc.stages) ||
+          (doc.stress !== undefined && doc.strain !== undefined)
+        ) {
           return { filename: baseName, format: "fit_maps_telemetry", badge: "热图", label: "合体热图", supported: true, magicValid: true, parsed: doc };
         }
         if (doc.seam_graph && (doc.drc_gate || doc.solver_handoff)) {
@@ -1250,11 +1664,13 @@
       }[ext];
       var embedded = null;
       if (ext === "fcraft") {
-        var jKey = Object.keys(zip.storedTexts).find(function (k) {
-          return k === "garment.json" || k === "manifest.json" || k.endsWith("/garment.json");
+        var jKey = ["project.json", "garment.json", "manifest.json"].find(function (k) {
+          return Object.prototype.hasOwnProperty.call(zip.storedTexts, k);
+        }) || Object.keys(zip.storedTexts).find(function (k) {
+          return k.endsWith("/garment.json") || k.endsWith("/project.json");
         });
         if (jKey) {
-          try { embedded = JSON.parse(zip.storedTexts[jKey]); } catch (_) {}
+          try { embedded = buildFcraftParsedPayload(JSON.parse(zip.storedTexts[jKey]), zip.extractedBytes); } catch (_) {}
         }
       }
       return {
@@ -1277,7 +1693,7 @@
         label: "GLB 模型",
         supported: glb.magicValid,
         magicValid: glb.magicValid,
-        parsed: null,
+        parsed: glb.mesh,
         meshCount: glb.meshCount
       };
     }
@@ -1381,6 +1797,12 @@
       low: "安全",
       high: "红区",
       gradient: "linear-gradient(90deg, #E5E1D9 0%, #E5E1D9 72%, #D92D20 100%)"
+    },
+    normals: {
+      label: "法线",
+      low: "RGB",
+      high: "XYZ",
+      gradient: "linear-gradient(90deg, #D9534F 0%, #5CB85C 50%, #428BCA 100%)"
     }
   };
 
@@ -1669,6 +2091,10 @@
     svgPanX: 0,
     svgPanY: 0,
     telemetryBias: { fit: 0, stress: 0, strain: 0, pressure: 0, collision: 0 },
+    importedTelemetry: null,
+    importedImages: new Map(),
+    emptyNotice3d: "",
+    verdictOverride: null,
     redZoneCount: 0,
     rafId: 0
   };
@@ -1813,6 +2239,34 @@
     return [229, 225, 217];
   }
 
+  function activeMapView() {
+    var y = ((state.camYaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    if (y >= Math.PI * 0.25 && y < Math.PI * 0.75) return "right";
+    if (y >= Math.PI * 0.75 && y < Math.PI * 1.25) return "back";
+    if (y >= Math.PI * 1.25 && y < Math.PI * 1.75) return "left";
+    return "front";
+  }
+
+  function findBoundMapImage() {
+    if (!state.importedImages || state.importedImages.size === 0) return null;
+    if (state.fitMode === "cloth") return null;
+    var view = activeMapView();
+    var directKey = (state.fitMode + "_" + view + ".png").toLowerCase();
+    if (state.importedImages.has(directKey)) return state.importedImages.get(directKey);
+    if (state.importedTelemetry && Array.isArray(state.importedTelemetry.images)) {
+      for (var i = 0; i < state.importedTelemetry.images.length; i++) {
+        var entry = state.importedTelemetry.images[i];
+        if (entry.channel === state.fitMode && entry.view === view && entry.file) {
+          var k = String(entry.file).toLowerCase();
+          if (state.importedImages.has(k)) return state.importedImages.get(k);
+        }
+      }
+    }
+    var frontKey = (state.fitMode + "_front.png").toLowerCase();
+    if (state.importedImages.has(frontKey)) return state.importedImages.get(frontKey);
+    return null;
+  }
+
   function render3D() {
     resizeCanvas();
     var rect = stage3d.getBoundingClientRect();
@@ -1821,6 +2275,28 @@
     if (w < 10 || h < 10) return;
 
     ctx3d.clearRect(0, 0, w, h);
+
+    var boundImg = findBoundMapImage();
+    if (boundImg && boundImg.complete && boundImg.naturalWidth > 0) {
+      var iw = boundImg.naturalWidth, ih = boundImg.naturalHeight;
+      var pad = 20;
+      var fitScale = Math.min((w - pad * 2) / iw, (h - pad * 2) / ih);
+      var dw = iw * fitScale, dh = ih * fitScale;
+      ctx3d.drawImage(boundImg, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      return;
+    }
+
+    var mesh = state.mesh3d;
+    if (!mesh || !mesh.vertices || mesh.vertices.length === 0 || !mesh.faces || mesh.faces.length === 0) {
+      ctx3d.save();
+      ctx3d.fillStyle = "#6F6A62";
+      ctx3d.font = "500 13px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx3d.textAlign = "center";
+      ctx3d.textBaseline = "middle";
+      ctx3d.fillText(state.emptyNotice3d || "暂无三维网格", w * 0.5, h * 0.5);
+      ctx3d.restore();
+      return;
+    }
 
     // Subtle studio floor shadow ellipse
     var cx = w * 0.5;
@@ -1835,7 +2311,6 @@
     ctx3d.fill();
     ctx3d.restore();
 
-    var mesh = state.mesh3d;
     var pose = state.poseCur;
     var yaw = state.camYaw + (pose.yaw || 0);
     var pitch = state.camPitch;
@@ -1916,21 +2391,28 @@
     var mode = state.fitMode;
     for (var di = 0; di < drawCount; di++) {
       var tri = drawList[di];
-      var c0 = evaluateVertexColor(mesh.meta[tri.i0], mode, pose);
-      var c1 = evaluateVertexColor(mesh.meta[tri.i1], mode, pose);
-      var c2 = evaluateVertexColor(mesh.meta[tri.i2], mode, pose);
-      var r = (c0[0] + c1[0] + c2[0]) / 3;
-      var g = (c0[1] + c1[1] + c2[1]) / 3;
-      var b = (c0[2] + c1[2] + c2[2]) / 3;
+      var fr, fg, fb;
+      if (mode === "normals") {
+        fr = clamp(Math.round((tri.nx * 0.5 + 0.5) * 255), 0, 255);
+        fg = clamp(Math.round((tri.ny * 0.5 + 0.5) * 255), 0, 255);
+        fb = clamp(Math.round((tri.nz * 0.5 + 0.5) * 255), 0, 255);
+      } else {
+        var c0 = evaluateVertexColor(mesh.meta[tri.i0], mode, pose);
+        var c1 = evaluateVertexColor(mesh.meta[tri.i1], mode, pose);
+        var c2 = evaluateVertexColor(mesh.meta[tri.i2], mode, pose);
+        var r = (c0[0] + c1[0] + c2[0]) / 3;
+        var g = (c0[1] + c1[1] + c2[1]) / 3;
+        var b = (c0[2] + c1[2] + c2[2]) / 3;
 
-      var ndl = Math.max(0, tri.nx * lx + tri.ny * ly + tri.nz * lz);
-      var fill = Math.max(0, -tri.nx * 0.5 + tri.ny * 0.2 + tri.nz * 0.4) * 0.22;
-      var rim = Math.pow(1 - Math.max(0, tri.nz), 2.2) * 0.12;
-      var shade = (tri.inside ? 0.56 : 0.42) + ndl * 0.56 + fill + rim;
+        var ndl = Math.max(0, tri.nx * lx + tri.ny * ly + tri.nz * lz);
+        var fill = Math.max(0, -tri.nx * 0.5 + tri.ny * 0.2 + tri.nz * 0.4) * 0.22;
+        var rim = Math.pow(1 - Math.max(0, tri.nz), 2.2) * 0.12;
+        var shade = (tri.inside ? 0.56 : 0.42) + ndl * 0.56 + fill + rim;
 
-      var fr = clamp(Math.round(r * shade), 16, 252);
-      var fg = clamp(Math.round(g * shade), 16, 252);
-      var fb = clamp(Math.round(b * shade), 16, 252);
+        fr = clamp(Math.round(r * shade), 16, 252);
+        fg = clamp(Math.round(g * shade), 16, 252);
+        fb = clamp(Math.round(b * shade), 16, 252);
+      }
       var css = "rgb(" + fr + "," + fg + "," + fb + ")";
 
       ctx3d.beginPath();
@@ -2002,6 +2484,24 @@
     patternSvg.setAttribute("viewBox", vx.toFixed(2) + " " + vy.toFixed(2) + " " + vw.toFixed(2) + " " + vh.toFixed(2));
   }
 
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function escapeAttr(str) {
+    return escapeHtml(str);
+  }
+
+  function sanitizeSvgPath(d) {
+    var s = String(d == null ? "" : d).trim();
+    return /^[0-9eE.,+\-\sMmLlHhVvCcSsQqTtAaZz]+$/.test(s) ? s : "";
+  }
+
   function render2D() {
     var html = "";
     var showSeams = state.layer2d === "seams" || Boolean(state.hotSeamId);
@@ -2009,21 +2509,23 @@
 
     if (state.dxfData && state.dxfData.pieces.length > 0) {
       state.dxfData.pieces.forEach(function (p) {
+        var pidAttr = escapeAttr(p.id);
         var sel = state.selectedPieceId === p.id ? " sel" : "";
-        html += '<g data-piece="' + p.id + '">';
+        html += '<g data-piece="' + pidAttr + '">';
         p.svgPolylines.forEach(function (pl) {
-          if (!pl.d) return;
+          var safeD = sanitizeSvgPath(pl.d);
+          if (!safeD) return;
           if (pl.role === "cut" || pl.role === "other") {
-            html += '<path class="piece-path' + sel + '" d="' + pl.d + '" data-piece="' + p.id + '"/>';
+            html += '<path class="piece-path' + sel + '" d="' + safeD + '" data-piece="' + pidAttr + '"/>';
           } else if (pl.role === "sew") {
-            html += '<path class="sew-line" d="' + pl.d + '"/>';
+            html += '<path class="sew-line" d="' + safeD + '"/>';
           } else if (pl.role === "notch") {
-            html += '<path class="notch-mark" d="' + pl.d + '"/>';
+            html += '<path class="notch-mark" d="' + safeD + '"/>';
           } else if (pl.role === "grain" && (showGrain || state.layer2d === "pieces")) {
-            html += '<path class="grain-line" d="' + pl.d + '"/>';
+            html += '<path class="grain-line" d="' + safeD + '"/>';
           }
         });
-        html += '<text class="piece-label" x="' + p.svgCenter.x.toFixed(1) + '" y="' + p.svgCenter.y.toFixed(1) + '">' + escapeHtml(p.name) + "</text>";
+        html += '<text class="piece-label" x="' + Number(p.svgCenter.x || 0).toFixed(1) + '" y="' + Number(p.svgCenter.y || 0).toFixed(1) + '">' + escapeHtml(p.name) + "</text>";
         html += "</g>";
       });
     } else {
@@ -2031,22 +2533,27 @@
       var seams = (state.bundle.seam_graph && state.bundle.seam_graph.seam_edges) || [];
 
       pieces.forEach(function (p, idx) {
-        var pid = p.id || p.piece_id || ("p_" + idx);
+        var pid = String(p.id || p.piece_id || ("p_" + idx));
+        var pidAttr = escapeAttr(pid);
         var sel = state.selectedPieceId === pid ? " sel" : "";
         var name = p.name || ("裁片 " + (idx + 1));
-        if (p.d) {
-          html += '<g data-piece="' + pid + '">';
-          html += '<path class="piece-path' + sel + '" d="' + p.d + '" data-piece="' + pid + '"/>';
-          if (showSeams && p.sewD) html += '<path class="sew-line" d="' + p.sewD + '"/>';
-          if (showGrain && p.grainD) html += '<path class="grain-line" d="' + p.grainD + '"/>';
-          if (p.notchD) html += '<path class="notch-mark" d="' + p.notchD + '"/>';
-          html += '<text class="piece-label" x="' + (p.cx || 120) + '" y="' + (p.cy || 200) + '">' + escapeHtml(name) + "</text>";
+        var safeD = sanitizeSvgPath(p.d);
+        if (safeD) {
+          html += '<g data-piece="' + pidAttr + '">';
+          html += '<path class="piece-path' + sel + '" d="' + safeD + '" data-piece="' + pidAttr + '"/>';
+          var safeSew = sanitizeSvgPath(p.sewD);
+          var safeGrain = sanitizeSvgPath(p.grainD);
+          var safeNotch = sanitizeSvgPath(p.notchD);
+          if (showSeams && safeSew) html += '<path class="sew-line" d="' + safeSew + '"/>';
+          if (showGrain && safeGrain) html += '<path class="grain-line" d="' + safeGrain + '"/>';
+          if (safeNotch) html += '<path class="notch-mark" d="' + safeNotch + '"/>';
+          html += '<text class="piece-label" x="' + (Number(p.cx) || 120) + '" y="' + (Number(p.cy) || 200) + '">' + escapeHtml(name) + "</text>";
           html += "</g>";
         } else {
           var col = idx % 3, row = Math.floor(idx / 3);
           var rx = 44 + col * 194, ry = 46 + row * 174, rw = 166, rh = 148;
-          html += '<g data-piece="' + pid + '">';
-          html += '<rect class="piece-path' + sel + '" x="' + rx + '" y="' + ry + '" width="' + rw + '" height="' + rh + '" rx="12" data-piece="' + pid + '"/>';
+          html += '<g data-piece="' + pidAttr + '">';
+          html += '<rect class="piece-path' + sel + '" x="' + rx + '" y="' + ry + '" width="' + rw + '" height="' + rh + '" rx="12" data-piece="' + pidAttr + '"/>';
           html += '<text class="piece-label" x="' + (rx + rw / 2) + '" y="' + (ry + rh / 2) + '">' + escapeHtml(name) + "</text>";
           html += "</g>";
         }
@@ -2054,27 +2561,21 @@
 
       if (showSeams) {
         seams.forEach(function (s, idx) {
-          var sid = s.id || s.seam_id || ("s_" + idx);
+          var sid = String(s.id || s.seam_id || ("s_" + idx));
           var p1 = s.p1 || [120, 88 + idx * 54];
           var p2 = s.p2 || [320, 88 + idx * 54];
-          var mx = (p1[0] + p2[0]) / 2;
-          var my = Math.min(p1[1], p2[1]) - 28;
+          var x1 = Number(p1[0]) || 0, y1 = Number(p1[1]) || 0;
+          var x2 = Number(p2[0]) || 0, y2 = Number(p2[1]) || 0;
+          var mx = (x1 + x2) / 2;
+          var my = Math.min(y1, y2) - 28;
           var hot = state.hotSeamId === sid ? " hot" : "";
-          html += '<path class="seam-arc' + hot + '" data-seam="' + sid + '" data-zone="' + (s.zone || "") + '" d="M' + p1[0] + "," + p1[1] + " Q" + mx + "," + my + " " + p2[0] + "," + p2[1] + '"/>';
+          html += '<path class="seam-arc' + hot + '" data-seam="' + escapeAttr(sid) + '" data-zone="' + escapeAttr(s.zone || "") + '" d="M' + x1 + "," + y1 + " Q" + mx + "," + my + " " + x2 + "," + y2 + '"/>';
         });
       }
     }
 
     patternSvg.innerHTML = html;
     updateSvgViewBox();
-  }
-
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
   }
 
   /* =========================================================================
@@ -2093,6 +2594,50 @@
   }
 
   function updateMetricFooter() {
+    var imp = state.importedTelemetry;
+    if (imp && imp.totals) {
+      var t = imp.totals;
+      if (state.fitMode === "stress") {
+        metricTitle.textContent = "最大膜应力";
+        metricValue.textContent = typeof t.max_stress_n_per_m === "number" ? t.max_stress_n_per_m.toFixed(1) + " N/m" : "未测";
+        return;
+      }
+      if (state.fitMode === "strain") {
+        metricTitle.textContent = "最大拉伸";
+        metricValue.textContent = typeof t.max_strain_pct === "number" ? t.max_strain_pct.toFixed(1) + " %" : "未测";
+        return;
+      }
+      if (state.fitMode === "pressure") {
+        metricTitle.textContent = "峰值压力";
+        metricValue.textContent = typeof t.peak_pressure_kpa === "number"
+          ? t.peak_pressure_kpa.toFixed(2) + " kPa (" + Math.round(t.peak_pressure_kpa * 1000) + " Pa)"
+          : "未测";
+        return;
+      }
+      if (state.fitMode === "collision") {
+        metricTitle.textContent = "穿模深度";
+        metricValue.textContent = typeof t.penetration_mm === "number" ? t.penetration_mm.toFixed(2) + " mm" : "未测";
+        return;
+      }
+      if (state.fitMode === "normals") {
+        metricTitle.textContent = "翻面计数";
+        metricValue.textContent = Number(t.flipped_normal_count || 0) + " 面";
+        return;
+      }
+      metricTitle.textContent = "采样帧遥测";
+      var imgBound = Array.isArray(imp.images) ? imp.images.length : 0;
+      metricValue.textContent = typeof t.peak_pressure_kpa === "number"
+        ? t.peak_pressure_kpa.toFixed(2) + " kPa · " + imgBound + " 图"
+        : (imgBound > 0 ? imgBound + " 张映射" : "已载入");
+      return;
+    }
+
+    if (state.verdictOverride && state.verdictOverride.ok === null) {
+      metricTitle.textContent = "合体遥测";
+      metricValue.textContent = "未导入";
+      return;
+    }
+
     var tel = (state.bundle && state.bundle.fit_telemetry) || DEFAULT_BUNDLE.fit_telemetry;
     var boost = state.poseCur.boost || 0;
     if (state.fitMode === "stress") {
@@ -2108,6 +2653,9 @@
       metricTitle.textContent = "穿模区域";
       var cnt = state.redZoneCount + (boost >= 0.30 ? 1 : 0);
       metricValue.textContent = cnt + " 处";
+    } else if (state.fitMode === "normals") {
+      metricTitle.textContent = "翻面计数";
+      metricValue.textContent = "0 面";
     } else {
       var item = tel[state.fitMode] || tel.fit;
       metricTitle.textContent = item.label;
@@ -2117,27 +2665,48 @@
 
   function renderSeamPanel() {
     styleTitle.textContent = state.bundle.style_name || "未命名样衣";
-    var ok = (!state.bundle.drc_gate || state.bundle.drc_gate.ok !== false) && state.redZoneCount === 0;
-    healthDot.className = ok ? "health-dot" : "health-dot warn";
-    verdictLabel.textContent = ok ? "通过" : "待修红区";
-    verdictLabel.className = ok ? "verdict-text" : "verdict-text warn";
+    if (state.verdictOverride) {
+      if (state.verdictOverride.ok === true) {
+        healthDot.className = "health-dot";
+        verdictLabel.className = "verdict-text";
+      } else if (state.verdictOverride.ok === false) {
+        healthDot.className = "health-dot warn";
+        verdictLabel.className = "verdict-text warn";
+      } else {
+        healthDot.className = "health-dot muted";
+        verdictLabel.className = "verdict-text muted";
+      }
+      verdictLabel.textContent = state.verdictOverride.text;
+    } else {
+      var ok = (!state.bundle.drc_gate || state.bundle.drc_gate.ok !== false) && state.redZoneCount === 0;
+      healthDot.className = ok ? "health-dot" : "health-dot warn";
+      verdictLabel.textContent = ok ? "通过" : "待修红区";
+      verdictLabel.className = ok ? "verdict-text" : "verdict-text warn";
+    }
 
     var seams = (state.bundle.seam_graph && state.bundle.seam_graph.seam_edges) || [];
-    if (seams.length === 0 && state.dxfData) {
+    if (seams.length === 0 && state.dxfData && state.dxfData.pieces.length > 0) {
       seamList.innerHTML = state.dxfData.pieces.map(function (p) {
         var sel = state.selectedPieceId === p.id ? " hot" : "";
-        return '<div class="seam-row' + sel + '" data-dxf-piece="' + p.id + '"><span>' +
+        return '<div class="seam-row' + sel + '" data-dxf-piece="' + escapeAttr(p.id) + '"><span>' +
           escapeHtml(p.name) + "</span><strong>" +
           Math.round(p.bounds.width) + "×" + Math.round(p.bounds.height) + "</strong></div>";
       }).join("");
+    } else if (seams.length === 0 && state.importedTelemetry && Array.isArray(state.importedTelemetry.pieces)) {
+      seamList.innerHTML = state.importedTelemetry.pieces.map(function (p) {
+        var pk = typeof p.peak_pressure_kpa === "number" ? p.peak_pressure_kpa.toFixed(2) + " kPa" : "—";
+        var st = typeof p.max_strain_pct === "number" ? p.max_strain_pct.toFixed(1) + "%" : "—";
+        return '<div class="seam-row" data-piece-metric="' + escapeAttr(p.piece_id || p.name) + '"><span>' +
+          escapeHtml(p.name || p.piece_id) + "</span><strong>" + escapeHtml(pk + " · " + st) + "</strong></div>";
+      }).join("");
     } else {
       seamList.innerHTML = seams.map(function (s, idx) {
-        var sid = s.id || s.seam_id || ("s_" + idx);
+        var sid = String(s.id || s.seam_id || ("s_" + idx));
         var labelA = s.labelA || humanizeEdge(s.edge_a);
         var labelB = s.labelB || humanizeEdge(s.edge_b);
         var ease = Number(s.ease_mm || 0);
         var hot = state.hotSeamId === sid ? " hot" : "";
-        return '<div class="seam-row' + hot + '" data-seam="' + sid + '" data-zone="' + (s.zone || "") + '">' +
+        return '<div class="seam-row' + hot + '" data-seam="' + escapeAttr(sid) + '" data-zone="' + escapeAttr(s.zone || "") + '">' +
           "<span>" + escapeHtml(labelA + " ↔ " + labelB) + "</span>" +
           "<strong>" + (ease >= 0 ? "+" : "") + ease.toFixed(1) + " mm</strong></div>";
       }).join("");
@@ -2377,8 +2946,51 @@
   /* =========================================================================
    * 11. MULTI-FORMAT FILE IMPORT & EXPORT
    * ========================================================================= */
+  function resetDocumentState(styleName) {
+    state.dxfData = null;
+    state.mesh3d = null;
+    state.importedTelemetry = null;
+    state.selectedPieceId = null;
+    state.hotSeamId = null;
+    state.hotSeamZone = null;
+    state.redZoneCount = 0;
+    state.telemetryBias = { fit: 0, stress: 0, strain: 0, pressure: 0, collision: 0 };
+    state.emptyNotice3d = "";
+    state.verdictOverride = { ok: null, text: "未验证" };
+    state.bundle = {
+      style_name: styleName || "未命名样衣",
+      drc_gate: null,
+      seam_graph: { pieces: [], seam_edges: [] }
+    };
+  }
+
+  function loadImageFromFile(file) {
+    return new Promise(function (resolve) {
+      if (typeof Image === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+        resolve(null);
+        return;
+      }
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { resolve(null); };
+      img.src = url;
+    });
+  }
+
   async function handleImportedFile(file) {
     if (!file) return;
+    var baseName = String(file.name || "").split("/").pop().split("\\").pop();
+    if (/\.png$/i.test(baseName)) {
+      var img = await loadImageFromFile(file);
+      if (img) {
+        state.importedImages.set(baseName.toLowerCase(), img);
+        render3D();
+        showToast("已绑定贴图 · " + baseName);
+      }
+      return;
+    }
+
     var buf = await file.arrayBuffer();
     var res = detectAndParseBundle(file.name, new Uint8Array(buf));
     formatPill.textContent = res.badge || "样衣";
@@ -2388,15 +3000,17 @@
       return;
     }
 
-    var cleanTitle = file.name.replace(/\.[^.]+$/, "");
+    var cleanTitle = baseName.replace(/\.[^.]+$/, "");
 
     if (res.format === "dxf" && res.parsed) {
+      resetDocumentState(cleanTitle);
       state.dxfData = res.parsed;
-      state.bundle = Object.assign({}, state.bundle, { style_name: cleanTitle });
+      state.emptyNotice3d = "仅载入 2D DXF 纸样 · 暂无 3D 网格";
       state.svgZoom = 1.0;
       state.svgPanX = 0;
       state.svgPanY = 0;
       if (state.heroIs3d) swapHero();
+      render3D();
       render2D();
       renderSeamPanel();
       showToast("已载入 DXF 纸样 · " + res.parsed.pieceCount + " 片");
@@ -2404,27 +3018,107 @@
     }
 
     if (res.format === "obj" && res.parsed) {
+      resetDocumentState(res.parsed.name || cleanTitle);
       state.mesh3d = buildObjRenderMesh(res.parsed);
-      state.bundle = Object.assign({}, state.bundle, { style_name: res.parsed.name || cleanTitle });
       state.camZoom = 1.0;
       if (!state.heroIs3d) swapHero();
       render3D();
+      render2D();
       renderSeamPanel();
       showToast("已载入三维网格 · " + res.parsed.triangleCount + " 面");
       return;
     }
 
+    if (res.format === "glb") {
+      resetDocumentState((res.parsed && res.parsed.name) || cleanTitle);
+      if (res.parsed) {
+        state.mesh3d = buildObjRenderMesh(res.parsed);
+        state.camZoom = 1.0;
+        if (!state.heroIs3d) swapHero();
+        render3D();
+        render2D();
+        renderSeamPanel();
+        showToast("已载入 GLB 网格 · " + res.parsed.triangleCount + " 面");
+      } else {
+        state.emptyNotice3d = "已识别 GLB 头 · 无可用三角网格";
+        render3D();
+        render2D();
+        renderSeamPanel();
+        showToast("已识别 GLB 模型" + (res.meshCount != null ? " · " + res.meshCount + " 组" : ""));
+      }
+      return;
+    }
+
+    if (res.format === "fcraft") {
+      var fc = res.parsed;
+      resetDocumentState((fc && fc.name) || cleanTitle);
+      if (fc && fc.pattern2d) {
+        state.dxfData = fc.pattern2d;
+      }
+      if (fc && Array.isArray(fc.seamEdges)) {
+        state.bundle.seam_graph.seam_edges = fc.seamEdges;
+      }
+      if (fc && fc.mesh3d) {
+        state.mesh3d = buildObjRenderMesh(fc.mesh3d);
+        if (!state.heroIs3d) swapHero();
+      } else if (fc && fc.pattern2d) {
+        state.emptyNotice3d = "已载入 FCRAFT 纸样 · 尚无缓存 3D 网格";
+        if (state.heroIs3d) swapHero();
+      } else {
+        state.emptyNotice3d = "已识别 FCRAFT 容器（" + (res.entryCount || 0) + " 项）· 无可解析几何";
+      }
+      render3D();
+      render2D();
+      renderSeamPanel();
+      if (fc && fc.mesh3d) {
+        showToast("已载入 FCRAFT · " + (fc.pattern2d ? fc.pattern2d.pieceCount + " 片 · " : "") + fc.mesh3d.triangleCount + " 面");
+      } else if (fc && fc.pattern2d) {
+        showToast("已载入 FCRAFT 纸样 · " + fc.pattern2d.pieceCount + " 片");
+      } else {
+        showToast("已识别 FCRAFT 工程" + (res.entryCount ? " · " + res.entryCount + " 项" : ""));
+      }
+      return;
+    }
+
     if (res.format === "fit_maps_telemetry" && res.parsed) {
       var doc = res.parsed;
-      state.redZoneCount = Number(doc.red_zone_count || (Array.isArray(doc.red_zones) ? doc.red_zones.length : 0));
-      state.telemetryBias = {
-        fit: Number((doc.channels && doc.channels.fit) || 0) * 0.25,
-        stress: Number((doc.channels && doc.channels.stress) || 0) * 0.25,
-        strain: Number((doc.channels && doc.channels.strain) || 0) * 0.25,
-        pressure: Number((doc.channels && doc.channels.pressure) || 0) * 0.25,
-        collision: state.redZoneCount > 0 ? 0.28 : 0
-      };
-      state.fitMode = state.redZoneCount > 0 ? "collision" : "fit";
+      var totals = doc.totals || null;
+      var artifacts = (totals && Array.isArray(totals.visual_artifacts)) ? totals.visual_artifacts : [];
+      var penMm = totals && typeof totals.penetration_mm === "number" ? totals.penetration_mm : 0;
+      var flippedCount = totals ? Number(totals.flipped_normal_count || 0) : 0;
+      var redCount = totals
+        ? (artifacts.length + (penMm > 0 && artifacts.indexOf("avatar_penetration") < 0 ? 1 : 0))
+        : Number(doc.red_zone_count || (Array.isArray(doc.red_zones) ? doc.red_zones.length : 0));
+
+      state.importedTelemetry = doc;
+      state.redZoneCount = redCount;
+      state.bundle = Object.assign({}, state.bundle, {
+        style_name: doc.style_name || state.bundle.style_name || cleanTitle
+      });
+      if (totals) {
+        state.telemetryBias = {
+          fit: clamp(penMm / 10, 0, 1) * 0.35,
+          stress: clamp((Number(totals.max_stress_n_per_m) || 0) / 250, 0, 1) * 0.35,
+          strain: clamp((Number(totals.max_strain_pct) || 0) / 20, 0, 1) * 0.35,
+          pressure: clamp((Number(totals.peak_pressure_kpa) || 0) / 6, 0, 1) * 0.35,
+          collision: redCount > 0 ? 0.32 : 0
+        };
+        var hasIssue = redCount > 0 || flippedCount > 0;
+        state.verdictOverride = {
+          ok: !hasIssue,
+          text: hasIssue ? ("异常 " + (redCount || flippedCount) + " 项") : "实测已载入"
+        };
+      } else {
+        state.telemetryBias = {
+          fit: Number((doc.channels && doc.channels.fit) || 0) * 0.25,
+          stress: Number((doc.channels && doc.channels.stress) || 0) * 0.25,
+          strain: Number((doc.channels && doc.channels.strain) || 0) * 0.25,
+          pressure: Number((doc.channels && doc.channels.pressure) || 0) * 0.25,
+          collision: redCount > 0 ? 0.28 : 0
+        };
+        state.verdictOverride = null;
+      }
+      state.fitMode = redCount > 0 ? "collision" : (totals && typeof totals.peak_pressure_kpa === "number" ? "pressure" : "fit");
       capsule3d.querySelectorAll("[data-fit]").forEach(function (b) {
         var active = b.getAttribute("data-fit") === state.fitMode;
         b.classList.toggle("on", active && state.fitMode !== "collision");
@@ -2433,23 +3127,27 @@
       updateFitLegend();
       render3D();
       renderSeamPanel();
-      showToast("已载入合体热图");
+      var imgTotal = Array.isArray(doc.images) ? doc.images.length : 0;
+      showToast(imgTotal > 0 ? ("已载入合体遥测 · " + imgTotal + " 张映射") : "已载入合体热图");
       return;
     }
 
     if ((res.format === "lite_viewer_bundle" || res.format === "seam_graph" || res.format === "garment_json") && res.parsed) {
-      state.dxfData = null;
+      resetDocumentState(cleanTitle);
       var parsed = res.parsed;
       if (parsed.seam_graph) {
-        state.bundle = Object.assign({}, DEFAULT_BUNDLE, parsed);
+        state.bundle = Object.assign({}, parsed);
+        state.verdictOverride = parsed.drc_gate ? null : { ok: null, text: "未验证" };
       } else if (Array.isArray(parsed.pieces)) {
-        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
+        state.bundle = {
           style_name: parsed.style_name || cleanTitle,
+          drc_gate: null,
           seam_graph: parsed
-        });
+        };
       } else if (Array.isArray(parsed.panels)) {
-        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
+        state.bundle = {
           style_name: parsed.name || cleanTitle,
+          drc_gate: null,
           seam_graph: {
             pieces: parsed.panels.map(function (p, i) {
               return { id: p.id || ("p_" + i), name: p.name || ("裁片 " + (i + 1)) };
@@ -2463,33 +3161,40 @@
               };
             })
           }
-        });
+        };
       } else {
-        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
-          style_name: parsed.name || cleanTitle
-        });
+        state.bundle = { style_name: parsed.name || cleanTitle, drc_gate: null, seam_graph: { pieces: [], seam_edges: [] } };
       }
+      state.emptyNotice3d = "已载入结构定义 · 暂无 3D 网格";
+      if (state.heroIs3d) swapHero();
+      render3D();
       render2D();
       renderSeamPanel();
       showToast("已载入" + res.label);
       return;
     }
 
-    // Binary containers (.fcraft, .zprj, .sproj, .glb)
-    state.bundle = Object.assign({}, state.bundle, { style_name: cleanTitle });
+    // Proprietary binary containers (.zprj, .sproj): clear stale geometry honestly.
+    resetDocumentState(cleanTitle);
+    state.emptyNotice3d = "已识别 " + res.label + "（" + (res.entryCount || 0) + " 项）· 需桥接解包几何";
+    render3D();
+    render2D();
     renderSeamPanel();
-    if (res.format === "glb") {
-      showToast("已识别 GLB 模型" + (res.meshCount != null ? " · " + res.meshCount + " 组" : ""));
-    } else if (res.parsed) {
-      showToast("已载入 " + res.label);
-    } else {
-      showToast("已识别 " + res.label + (res.entryCount ? " · " + res.entryCount + " 项" : ""));
-    }
+    showToast("已识别 " + res.label + (res.entryCount ? " · " + res.entryCount + " 项" : ""));
+  }
+
+  async function handleImportedFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    var files = Array.from(fileList);
+    // Load non-PNG manifests/geometry first, then attach PNG map images on top.
+    var nonPngs = files.filter(function (f) { return !/\.png$/i.test(f.name); });
+    var pngs = files.filter(function (f) { return /\.png$/i.test(f.name); });
+    for (var i = 0; i < nonPngs.length; i++) await handleImportedFile(nonPngs[i]);
+    for (var j = 0; j < pngs.length; j++) await handleImportedFile(pngs[j]);
   }
 
   fileInput.addEventListener("change", function (e) {
-    var f = e.target.files && e.target.files[0];
-    if (f) handleImportedFile(f);
+    if (e.target.files && e.target.files.length > 0) handleImportedFiles(e.target.files);
     fileInput.value = "";
   });
 
@@ -2509,8 +3214,9 @@
     e.preventDefault();
     dragDepth = 0;
     document.body.classList.remove("drag-over");
-    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) handleImportedFile(f);
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleImportedFiles(e.dataTransfer.files);
+    }
   });
 
   // Export clean bundle snapshot

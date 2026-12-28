@@ -289,6 +289,68 @@ pub fn run_2d_drc_gate(template: &GarmentTemplate, body_cm: Option<[f64; 6]>) ->
     let graph = export_seam_edge_graph(template);
     let mut issues = Vec::new();
 
+    // 0. Structural seam reference and normalized interval validation (matches native compiler rules).
+    for seam in &template.seams {
+        for bref in seam.references() {
+            let panel = template.panels.iter().find(|p| p.id == bref.panel);
+            let Some(panel) = panel else {
+                issues.push(DrcIssue {
+                    code: "drc_missing_seam_panel".to_owned(),
+                    stage: "stage_1_2d_sewing".to_owned(),
+                    location: format!("seam[{}]", seam.id),
+                    detail: format!(
+                        "Seam '{}' references missing panel '{}'.",
+                        seam.id, bref.panel
+                    ),
+                    fix: format!(
+                        "Update seam '{}' to reference an existing panel id instead of '{}'.",
+                        seam.id, bref.panel
+                    ),
+                });
+                continue;
+            };
+            if let (Some(poly), Some(edge_name)) = (panel.polygon.as_ref(), bref.edge.as_deref()) {
+                if !poly.edges.iter().any(|e| e == edge_name) {
+                    issues.push(DrcIssue {
+                        code: "drc_missing_seam_edge".to_owned(),
+                        stage: "stage_1_2d_sewing".to_owned(),
+                        location: format!("seam[{}]", seam.id),
+                        detail: format!(
+                            "Seam '{}' references missing edge '{}' on panel '{}'.",
+                            seam.id, edge_name, panel.id
+                        ),
+                        fix: format!(
+                            "Reference one of panel '{}' named edges ({:?}) in seam '{}'.",
+                            panel.id, poly.edges, seam.id
+                        ),
+                    });
+                }
+            }
+            if !bref.range.iter().all(|v| v.is_finite())
+                || bref.range[0] < 0.0
+                || bref.range[1] > 1.0
+                || bref.range[1] - bref.range[0] < 1e-9
+            {
+                issues.push(DrcIssue {
+                    code: "drc_invalid_seam_range".to_owned(),
+                    stage: "stage_1_2d_sewing".to_owned(),
+                    location: format!("seam[{}]", seam.id),
+                    detail: format!(
+                        "Seam '{}' boundary '{}' has invalid range [{}, {}]; require 0 <= start < end <= 1.",
+                        seam.id,
+                        boundary_selector(bref),
+                        bref.range[0],
+                        bref.range[1]
+                    ),
+                    fix: format!(
+                        "Set normalized range on '{}' to finite values satisfying 0.0 <= start < end <= 1.0.",
+                        boundary_selector(bref)
+                    ),
+                });
+            }
+        }
+    }
+
     // 1. Seam length truing gate (<= 3.0 mm when ease is not explicitly enabled).
     for seam in &graph.seam_edges {
         if !seam.active {
@@ -437,15 +499,41 @@ pub fn build_red_zone_off_report(
         ("UNVERIFIED", "UNVERIFIED", "UNVERIFIED")
     };
 
+    let pose_status = agent_check_report
+        .and_then(|rep| {
+            let explicit_stage = rep["stages"]["stage_6_pose_render"].as_str();
+            let pose_verified = rep["pose_render"]["verified"].as_bool();
+            if explicit_stage == Some("FAIL") || pose_verified == Some(false) {
+                Some("FAIL")
+            } else if explicit_stage == Some("PASS") || pose_verified == Some(true) {
+                Some("PASS")
+            } else {
+                None
+            }
+        })
+        .unwrap_or("UNVERIFIED");
+
+    let stage5 = if agent_check_report.is_some() {
+        "PASS"
+    } else {
+        "UNVERIFIED"
+    };
+
     let stage1 = if red_zones.iter().any(|z| z.stage == "stage_1_2d_sewing") {
         "FAIL"
     } else {
         "PASS"
     };
 
-    let verdict = if !red_zones.is_empty() || sim_status == "FAIL" {
+    let any_fail = !red_zones.is_empty()
+        || [stage1, sim_status, fit_status, coll_status, stage5, pose_status]
+            .contains(&"FAIL");
+    let any_unverified = [stage1, sim_status, fit_status, coll_status, stage5, pose_status]
+        .contains(&"UNVERIFIED");
+
+    let verdict = if any_fail {
         "RED_ZONE_FAIL"
-    } else if sim_status == "UNVERIFIED" {
+    } else if any_unverified {
         "UNVERIFIED"
     } else {
         "PASS"
@@ -461,8 +549,8 @@ pub fn build_red_zone_off_report(
             "stage_2_sim_fabric": sim_status,
             "stage_3_fit_maps": fit_status,
             "stage_4_collision_normals": coll_status,
-            "stage_5_measurements": if agent_check_report.is_some() { "PASS" } else { "UNVERIFIED" },
-            "stage_6_pose_render": "UNVERIFIED",
+            "stage_5_measurements": stage5,
+            "stage_6_pose_render": pose_status,
         }),
         red_zones,
     }
@@ -497,73 +585,13 @@ pub fn export_lite_viewer_manifest(
 }
 
 /// F6: Minimal 5-tool MCP profile exposing zero raw vertex/point indices.
+/// Delegates directly to `atelier_mcp::tool_catalog()` as the single source of truth.
 pub fn minimal_mcp_profile() -> Value {
     json!({
         "profile": "atelier-ax-minimal-v1",
         "max_tools": 5,
         "raw_vertex_indices_allowed": false,
-        "tools": [
-            {
-                "name": "garment_compile",
-                "description": "Compile semantic pattern edits (no raw indices), run 2D DRC gate, and emit SeamEdge graph + plan_sha256.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "source_format": { "type": "string", "enum": ["fcraft", "garment_json", "dxf_astm", "et_prj_readonly"] },
-                        "semantic_edits": { "type": "array", "items": { "type": "string" } }
-                    },
-                    "required": ["source_format"]
-                }
-            },
-            {
-                "name": "garment_diff",
-                "description": "Compare two plan_sha256 revisions by semantic seam arc-length delta, ease delta, and affected pieces.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "base_plan_sha256": { "type": "string" },
-                        "target_plan_sha256": { "type": "string" }
-                    },
-                    "required": ["base_plan_sha256", "target_plan_sha256"]
-                }
-            },
-            {
-                "name": "garment_simulate",
-                "description": "Simulate a DRC-verified plan on FashionCraft VBD, NVIDIA Newton SolverStyle3D, or NeDO neural backend.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "plan_sha256": { "type": "string" },
-                        "backend": { "type": "string", "enum": ["fashion_craft_vbd", "newton_style3d", "nedo_neural"] },
-                        "particle_distance_mm": { "type": "number", "default": 5.0 }
-                    },
-                    "required": ["plan_sha256"]
-                }
-            },
-            {
-                "name": "garment_status",
-                "description": "Read asynchronous simulation or retopology job progress without blocking.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "job_id": { "type": "string" }
-                    },
-                    "required": ["job_id"]
-                }
-            },
-            {
-                "name": "garment_inspect",
-                "description": "Return 6-stage red-zone-off verdict, retopology mesh health, and multi-format Lite Viewer manifest.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "plan_sha256": { "type": "string" },
-                        "include_retopo_check": { "type": "boolean", "default": true }
-                    },
-                    "required": ["plan_sha256"]
-                }
-            }
-        ]
+        "tools": crate::atelier_mcp::tool_catalog(),
     })
 }
 
@@ -599,20 +627,65 @@ mod tests {
     }
 
     #[test]
+    fn f3_drc_gate_rejects_missing_seam_panel_edge_and_out_of_range_interval() {
+        // 1. Missing seam panel on both ends must fail DRC and handoff.
+        let mut missing_panel = presets::basic(GarmentKind::Tshirt, 6);
+        missing_panel.seams[0].a.panel = "missing-left".to_owned();
+        missing_panel.seams[0].b.panel = "missing-right".to_owned();
+        let drc_missing = run_2d_drc_gate(&missing_panel, None);
+        assert!(!drc_missing.ok);
+        assert!(
+            drc_missing
+                .issues
+                .iter()
+                .any(|i| i.code == "drc_missing_seam_panel")
+        );
+        let handoff = export_solver_handoff(&missing_panel, SolverBackend::NedoNeural, "colab_l4", 5.0);
+        assert!(!handoff.drc_passed);
+
+        // 2. Out-of-bounds interval [0.0, 1.1] must fail DRC.
+        let mut bad_range = presets::basic(GarmentKind::Tshirt, 6);
+        bad_range.seams[0].a.range = [0.0, 1.1];
+        let drc_range = run_2d_drc_gate(&bad_range, None);
+        assert!(!drc_range.ok);
+        assert!(
+            drc_range
+                .issues
+                .iter()
+                .any(|i| i.code == "drc_invalid_seam_range")
+        );
+    }
+
+    #[test]
     fn f1_solver_handoff_supports_nedo_and_red_zone_report() {
         let tpl = presets::basic(GarmentKind::Tshirt, 6);
         let handoff = export_solver_handoff(&tpl, SolverBackend::NedoNeural, "colab_l4", 5.0);
         assert_eq!(handoff.backend, SolverBackend::NedoNeural);
         assert_eq!(handoff.particle_distance_mm, 5.0);
 
-        let fake_ok_check = json!({
+        // Static-only evidence leaves stage_6_pose_render UNVERIFIED -> overall verdict must NOT be PASS.
+        let static_only_check = json!({
             "ok": true,
             "simulated": true,
             "problems": [],
             "settling": { "settled": true }
         });
-        let report = build_red_zone_off_report(&tpl, Some(&fake_ok_check));
-        assert_eq!(report.contract, RED_ZONE_CONTRACT);
+        let unverified = build_red_zone_off_report(&tpl, Some(&static_only_check));
+        assert_eq!(unverified.contract, RED_ZONE_CONTRACT);
+        assert_eq!(unverified.stages["stage_6_pose_render"], "UNVERIFIED");
+        assert_eq!(unverified.verdict, "UNVERIFIED");
+        assert_eq!(unverified.red_zone_count, 0);
+
+        // When pose verification is also present and passing, overall verdict is PASS.
+        let full_ok_check = json!({
+            "ok": true,
+            "simulated": true,
+            "problems": [],
+            "settling": { "settled": true },
+            "pose_render": { "verified": true }
+        });
+        let report = build_red_zone_off_report(&tpl, Some(&full_ok_check));
+        assert_eq!(report.stages["stage_6_pose_render"], "PASS");
         assert_eq!(report.verdict, "PASS");
         assert_eq!(report.red_zone_count, 0);
     }
@@ -633,6 +706,11 @@ mod tests {
         let profile = minimal_mcp_profile();
         let tools = profile["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 5);
+        assert_eq!(
+            profile["tools"],
+            json!(crate::atelier_mcp::tool_catalog()),
+            "bridge profile must match live atelier_mcp tool catalog"
+        );
         let serialized = serde_json::to_string(&profile).unwrap();
         assert!(!serialized.contains("point_index"));
         assert!(!serialized.contains("vertex_id"));

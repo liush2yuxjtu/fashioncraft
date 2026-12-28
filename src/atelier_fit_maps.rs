@@ -10,7 +10,7 @@
 pub use crate::atelier_bridge::SolverBackend;
 use crate::{
     avatar::{MeshCollider, SurfaceMesh},
-    body_comfort, document, energy,
+    body_comfort, energy,
     garment::{CompiledGarment, GarmentTemplate, template::canonical_sha256},
     math::Jet,
     model::State,
@@ -461,8 +461,132 @@ fn ogc_pressure(input: &FitMapsInput<'_>, settings: &OgcSettings) -> Result<Vec<
     Ok(pressure)
 }
 
+fn garment_matches_template(
+    template: &GarmentTemplate,
+    garment: &CompiledGarment,
+) -> Result<(), String> {
+    let view = crate::garment::grading::apply::view(template)?;
+    let effective = view.as_ref().unwrap_or(template);
+    let expected = effective.compile()?;
+    let mismatch = || Err("Fit-map compiled garment does not match the supplied template revision".into());
+
+    if garment.mesh.uv.len() != expected.mesh.uv.len()
+        || garment.mesh.triangles.len() != expected.mesh.triangles.len()
+        || garment.panels.len() != expected.panels.len()
+        || garment.seams.len() != expected.seams.len()
+        || garment.materials.len() != expected.materials.len()
+    {
+        return mismatch();
+    }
+
+    for (actual_p, exp_p) in garment.panels.iter().zip(&expected.panels) {
+        if actual_p.id != exp_p.id
+            || actual_p.vertices != exp_p.vertices
+            || actual_p.triangles != exp_p.triangles
+            || actual_p.material != exp_p.material
+        {
+            return mismatch();
+        }
+    }
+
+    for (&actual_uv, &exp_uv) in garment.mesh.uv.iter().zip(&expected.mesh.uv) {
+        if actual_uv.distance_squared(exp_uv) > 1e-18 {
+            return mismatch();
+        }
+    }
+
+    for (actual_tri, exp_tri) in garment
+        .mesh
+        .triangles
+        .iter()
+        .zip(&expected.mesh.triangles)
+    {
+        if actual_tri.vertices != exp_tri.vertices
+            || actual_tri.material != exp_tri.material
+            || (actual_tri.area - exp_tri.area).abs() > 1e-10
+        {
+            return mismatch();
+        }
+    }
+
+    for (actual_m, exp_m) in garment.materials.iter().zip(&expected.materials) {
+        let same = (actual_m.warp - exp_m.warp).abs() <= 1e-9
+            && (actual_m.weft - exp_m.weft).abs() <= 1e-9
+            && (actual_m.shear - exp_m.shear).abs() <= 1e-9
+            && (actual_m.density - exp_m.density).abs() <= 1e-9
+            && (actual_m.bend_warp - exp_m.bend_warp).abs() <= 1e-9
+            && (actual_m.bend_weft - exp_m.bend_weft).abs() <= 1e-9;
+        if !same {
+            return mismatch();
+        }
+    }
+
+    Ok(())
+}
+
+fn commit_staged_files(out_dir: &Path, staged: &[(String, Vec<u8>)]) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    // Pre-check that no target path is a directory or non-file before touching out_dir.
+    for (name, _) in staged {
+        let target = out_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.is_dir() {
+                return Err(format!(
+                    "{}: target path is a directory",
+                    target.display()
+                ));
+            }
+        }
+    }
+    let stage_dir = tempfile::tempdir_in(out_dir)
+        .map_err(|e| format!("{}: failed to create staging directory: {e}", out_dir.display()))?;
+    let new_dir = stage_dir.path().join("new");
+    let backup_dir = stage_dir.path().join("backup");
+    fs::create_dir(&new_dir).map_err(|e| format!("{}: {e}", new_dir.display()))?;
+    fs::create_dir(&backup_dir).map_err(|e| format!("{}: {e}", backup_dir.display()))?;
+
+    for (name, bytes) in staged {
+        let path = new_dir.join(name);
+        fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+
+    let mut swapped: Vec<(String, bool)> = Vec::with_capacity(staged.len());
+    for (name, _) in staged {
+        let target = out_dir.join(name);
+        let backup = backup_dir.join(name);
+        let src = new_dir.join(name);
+        let had_existing = fs::symlink_metadata(&target).is_ok();
+        if had_existing {
+            if let Err(e) = fs::rename(&target, &backup) {
+                rollback_swapped(out_dir, &backup_dir, &swapped);
+                return Err(format!("{}: {e}", target.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&src, &target) {
+            if had_existing {
+                let _ = fs::rename(&backup, &target);
+            }
+            rollback_swapped(out_dir, &backup_dir, &swapped);
+            return Err(format!("{}: {e}", target.display()));
+        }
+        swapped.push((name.clone(), had_existing));
+    }
+    Ok(())
+}
+
+fn rollback_swapped(out_dir: &Path, backup_dir: &Path, swapped: &[(String, bool)]) {
+    for (name, had_existing) in swapped.iter().rev() {
+        let target = out_dir.join(name);
+        let _ = fs::remove_file(&target);
+        if *had_existing {
+            let _ = fs::rename(backup_dir.join(name), &target);
+        }
+    }
+}
+
 /// Write six maps for each of four views, a labeled front contact sheet and a JSON manifest.
-/// PNG digests bind the telemetry to the exact images. The manifest is published last.
+/// PNG digests bind the telemetry to the exact images. All files commit transactionally so a
+/// failed rerun never leaves mismatched images and telemetry.
 pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMapsTelemetry, String> {
     let n = input.garment.mesh.uv.len();
     let mesh = &input.garment.mesh;
@@ -488,6 +612,7 @@ pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMaps
     {
         return Err("Fit-map template pieces do not match the compiled garment".into());
     }
+    garment_matches_template(input.template, input.garment)?;
     let (min, max) = input.state.x.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(min, max), &p| (min.min(p), max.max(p)),
@@ -522,13 +647,13 @@ pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMaps
         })
         .collect();
     let measured = measure(&input, &pressure, min, max);
-    fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let extent = max - min;
     let frame = RenderFrame {
         centre: (min + max) * 0.5,
         pixels_per_metre: (f64::from(WIDTH - 40) / extent.x.max(extent.z).max(1e-9))
             .min(f64::from(HEIGHT - HEADER - FOOTER - 24) / extent.y.max(1e-9)),
     };
+    let mut staged_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(VIEWS.len() * CHANNELS.len() + 2);
     let mut images = Vec::with_capacity(VIEWS.len() * CHANNELS.len());
     let mut sheet = None;
     for (view, direction) in VIEWS {
@@ -547,7 +672,8 @@ pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMaps
                 _ => true,
             };
             label_map(map, view, channel, available);
-            let png = write_png(out_dir, format!("{}_{view}.png", channel.id()), map)?;
+            let (png, bytes) = encode_png(format!("{}_{view}.png", channel.id()), map)?;
+            staged_files.push((png.file.clone(), bytes));
             images.push(MapImage {
                 channel: channel.id().into(),
                 view: view.into(),
@@ -555,11 +681,9 @@ pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMaps
             });
         }
         if view == "front" {
-            sheet = Some(write_png(
-                out_dir,
-                CONTACT_SHEET_FILE.into(),
-                &contact_sheet(&maps),
-            )?);
+            let (png, bytes) = encode_png(CONTACT_SHEET_FILE.into(), &contact_sheet(&maps))?;
+            staged_files.push((png.file.clone(), bytes));
+            sheet = Some(png);
         }
     }
     let telemetry = FitMapsTelemetry {
@@ -588,16 +712,12 @@ pub fn write_fit_maps(out_dir: &Path, input: FitMapsInput<'_>) -> Result<FitMaps
         contact_sheet: sheet.expect("VIEWS includes front"),
     };
     let json = serde_json::to_vec_pretty(&telemetry).map_err(|e| e.to_string())?;
-    write_file(out_dir, TELEMETRY_FILE, &json)?;
+    staged_files.push((TELEMETRY_FILE.into(), json));
+    commit_staged_files(out_dir, &staged_files)?;
     Ok(telemetry)
 }
 
-fn write_file(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
-    let path = dir.join(file);
-    document::atomic_write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn write_png(dir: &Path, file: String, image: &RgbImage) -> Result<PngArtifact, String> {
+fn encode_png(file: String, image: &RgbImage) -> Result<(PngArtifact, Vec<u8>), String> {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
         .write_image(
@@ -607,11 +727,8 @@ fn write_png(dir: &Path, file: String, image: &RgbImage) -> Result<PngArtifact, 
             image::ExtendedColorType::Rgb8,
         )
         .map_err(|e| format!("{file}: {e}"))?;
-    write_file(dir, &file, &bytes)?;
-    Ok(PngArtifact {
-        file,
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
-    })
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    Ok((PngArtifact { file, sha256 }, bytes))
 }
 
 const WIDTH: u32 = 480;
@@ -994,6 +1111,7 @@ fn glyph(c: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document;
     use image::GenericImageView;
     use std::{collections::BTreeSet, sync::Arc};
 
@@ -1322,5 +1440,82 @@ mod tests {
         .finish();
         near(m.p95_strain_pct, 19.);
         near(m.max_strain_pct, 20.);
+    }
+
+    #[test]
+    fn rejects_stale_compiled_garment_after_template_dimension_edit() {
+        let template = GarmentTemplate::two_panel_demo();
+        let garment = template.compile().unwrap();
+        let mut mutated = template.clone();
+        mutated.panels[0].pattern.width += 0.02;
+        let out = document::tempdir().unwrap();
+        let err = write_fit_maps(
+            out.path(),
+            FitMapsInput {
+                template: &mutated,
+                garment: &garment,
+                state: &garment.initial_state,
+                avatar: None,
+                backend: SolverBackend::FashionCraftVbd,
+                frame: FitMapsFrame::InitialPlacement,
+                pressure: FitMapsPressure::Unavailable,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_rerun_preserves_previous_images_and_manifest_intact() {
+        let template = GarmentTemplate::two_panel_demo();
+        let garment = template.compile().unwrap();
+        let out = document::tempdir().unwrap();
+        let initial = write_fit_maps(
+            out.path(),
+            FitMapsInput {
+                template: &template,
+                garment: &garment,
+                state: &garment.initial_state,
+                avatar: None,
+                backend: SolverBackend::FashionCraftVbd,
+                frame: FitMapsFrame::InitialPlacement,
+                pressure: FitMapsPressure::Unavailable,
+            },
+        )
+        .unwrap();
+        let strain_before = fs::read(out.path().join("strain_front.png")).unwrap();
+        // Obstruction: replace pressure_back.png with a directory so rerun must fail atomically.
+        fs::remove_file(out.path().join("pressure_back.png")).unwrap();
+        fs::create_dir(out.path().join("pressure_back.png")).unwrap();
+        let mut deformed = garment.initial_state.clone();
+        for p in &mut deformed.x {
+            *p *= 1.15;
+        }
+        let err = write_fit_maps(
+            out.path(),
+            FitMapsInput {
+                template: &template,
+                garment: &garment,
+                state: &deformed,
+                avatar: None,
+                backend: SolverBackend::FashionCraftVbd,
+                frame: FitMapsFrame::SuppliedState,
+                pressure: FitMapsPressure::Unavailable,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+        let strain_after = fs::read(out.path().join("strain_front.png")).unwrap();
+        assert_eq!(strain_before, strain_after);
+        let expected_sha = initial
+            .images
+            .iter()
+            .find(|img| img.png.file == "strain_front.png")
+            .unwrap()
+            .png
+            .sha256
+            .clone();
+        assert_eq!(format!("{:x}", Sha256::digest(&strain_after)), expected_sha);
     }
 }

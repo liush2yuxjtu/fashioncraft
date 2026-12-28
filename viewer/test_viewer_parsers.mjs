@@ -2,10 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   classifyDxfLayer,
+  inflateRaw,
   parseAsciiDxf,
+  parseGlbMesh,
   parseObjMesh,
   detectAndParseBundle,
 } from "./parsers.mjs";
@@ -13,24 +16,27 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
-/** Build a valid minimal uncompressed (method 0) ZIP archive buffer for testing. */
-function makeStoredZip(files) {
+/** Build a valid minimal ZIP archive supporting Stored (0) and Deflated (8) entries. */
+function makeStoredZip(files, compressDeflate = false) {
   const enc = new TextEncoder();
   const localParts = [];
   const cdParts = [];
   let offset = 0;
 
-  for (const { name, content } of files) {
+  for (const { name, content, deflate } of files) {
     const nameBytes = enc.encode(name);
-    const dataBytes = typeof content === "string" ? enc.encode(content) : content;
+    const rawBytes = typeof content === "string" ? enc.encode(content) : content;
+    const useDeflate = deflate ?? compressDeflate;
+    const dataBytes = useDeflate ? new Uint8Array(zlib.deflateRawSync(rawBytes)) : rawBytes;
+    const method = useDeflate ? 8 : 0;
 
     const lfh = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(lfh.buffer);
     lv.setUint32(0, 0x04034b50, true); // PK\x03\x04
     lv.setUint16(4, 20, true);
-    lv.setUint16(8, 0, true); // stored
+    lv.setUint16(8, method, true);
     lv.setUint32(18, dataBytes.length, true);
-    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint32(22, rawBytes.length, true);
     lv.setUint16(26, nameBytes.length, true);
     lfh.set(nameBytes, 30);
 
@@ -39,9 +45,9 @@ function makeStoredZip(files) {
     cv.setUint32(0, 0x02014b50, true); // PK\x01\x02
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
-    cv.setUint16(10, 0, true); // stored
+    cv.setUint16(10, method, true);
     cv.setUint32(20, dataBytes.length, true);
-    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint32(24, rawBytes.length, true);
     cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     cdh.set(nameBytes, 46);
@@ -73,30 +79,41 @@ function makeStoredZip(files) {
   return out;
 }
 
-/** Build a valid minimal GLB 2.0 binary buffer with a JSON chunk. */
-function makeGlbBinary(gltfJson) {
+/** Build a valid GLB 2.0 binary buffer with optional BIN chunk geometry. */
+function makeGlbBinary(gltfJson, binBytes = null) {
   const enc = new TextEncoder();
   let jsonBytes = enc.encode(JSON.stringify(gltfJson));
-  const pad = (4 - (jsonBytes.length % 4)) % 4;
-  if (pad > 0) {
-    const padded = new Uint8Array(jsonBytes.length + pad);
+  const jPad = (4 - (jsonBytes.length % 4)) % 4;
+  if (jPad > 0) {
+    const padded = new Uint8Array(jsonBytes.length + jPad);
     padded.set(jsonBytes, 0);
-    padded.fill(0x20, jsonBytes.length); // space padding per glTF 2.0 spec
+    padded.fill(0x20, jsonBytes.length);
     jsonBytes = padded;
   }
-  const totalLen = 12 + 8 + jsonBytes.length;
+  let binPadded = null;
+  if (binBytes) {
+    const bPad = (4 - (binBytes.length % 4)) % 4;
+    binPadded = new Uint8Array(binBytes.length + bPad);
+    binPadded.set(binBytes, 0);
+  }
+  const totalLen = 12 + 8 + jsonBytes.length + (binPadded ? 8 + binPadded.length : 0);
   const buf = new Uint8Array(totalLen);
   const view = new DataView(buf.buffer);
-  // 'glTF' magic
   buf[0] = 0x67;
   buf[1] = 0x6c;
   buf[2] = 0x54;
   buf[3] = 0x46;
-  view.setUint32(4, 2, true); // version 2
+  view.setUint32(4, 2, true);
   view.setUint32(8, totalLen, true);
   view.setUint32(12, jsonBytes.length, true);
-  view.setUint32(16, 0x4e4f534a, true); // 'JSON'
+  view.setUint32(16, 0x4e4f534a, true);
   buf.set(jsonBytes, 20);
+  if (binPadded) {
+    const binOff = 20 + jsonBytes.length;
+    view.setUint32(binOff, binPadded.length, true);
+    view.setUint32(binOff + 4, 0x004e4942, true); // 'BIN\0'
+    buf.set(binPadded, binOff + 8);
+  }
   return buf;
 }
 
@@ -391,8 +408,8 @@ test("fashioncraft-lite-viewer.html inline JS has valid syntax and follows offli
   // Must have zero external CDN dependencies
   assert.equal(/https?:\/\//i.test(html), false, "must work 100% offline with zero external URLs");
 
-  // Must include all 6 Fit Map modes
-  for (const label of ["布料", "合体", "应力", "应变", "压力", "穿模"]) {
+  // Must include all 7 display modes (cloth + 6 native Fit Maps channels including normals)
+  for (const label of ["布料", "合体", "应力", "应变", "压力", "穿模", "法线"]) {
     assert.ok(html.includes(label), `missing Fit Map mode label: ${label}`);
   }
 
@@ -400,4 +417,104 @@ test("fashioncraft-lite-viewer.html inline JS has valid syntax and follows offli
   for (const posture of ["自然站", "T姿", "抬臂", "前伸", "抱臂", "弯腰", "坐姿", "左步", "右步", "转身"]) {
     assert.ok(html.includes(posture), `missing Posture label: ${posture}`);
   }
+
+  // Must support multi-file PNG + telemetry import and attribute escaping
+  assert.ok(html.includes("multiple"), "file input must support multi-file import");
+  assert.ok(html.includes(".png"), "file input must accept PNG fit map images");
+  assert.ok(html.includes("escapeAttr("), "inline viewer must escape dynamic SVG/DOM attributes");
+});
+
+test("deflated native .fcraft and indexed .glb decode real 2D/3D geometry without dependencies", () => {
+  // 1. Pure-JS inflateRaw round-trip
+  const phrase = "FashionCraft Atelier native archive ".repeat(40);
+  const deflated = new Uint8Array(zlib.deflateRawSync(Buffer.from(phrase, "utf8")));
+  const inflated = new TextDecoder().decode(inflateRaw(deflated));
+  assert.equal(inflated, phrase);
+
+  // 2. Deflated .fcraft with project.json + cache/x.f64 + cache/triangles.u32
+  const projectJson = JSON.stringify({
+    template: {
+      name: "Native Bodice",
+      panels: [
+        { id: "front", name: "Front", pattern: { width: 0.42, height: 0.56 } },
+        { id: "back", name: "Back", pattern: { width: 0.42, height: 0.58 } },
+      ],
+      seams: [
+        { id: "shoulder", a: { panel: "front", side: "top" }, b: { panel: "back", side: "top" } },
+      ],
+    },
+  });
+  const xBuf = new ArrayBuffer(3 * 3 * 8);
+  const xv = new DataView(xBuf);
+  [0, 0, 0, 0.5, 0, 0, 0, 0.6, 0.1].forEach((val, i) => xv.setFloat64(i * 8, val, true));
+  const tBuf = new ArrayBuffer(3 * 4);
+  const tv = new DataView(tBuf);
+  [0, 1, 2].forEach((val, i) => tv.setUint32(i * 4, val, true));
+
+  const fcraftBuf = makeStoredZip([
+    { name: "mimetype", content: "application/vnd.fashioncraft+zip", deflate: false },
+    { name: "project.json", content: projectJson, deflate: true },
+    { name: "cache/x.f64", content: new Uint8Array(xBuf), deflate: true },
+    { name: "cache/triangles.u32", content: new Uint8Array(tBuf), deflate: true },
+  ]);
+  const fcRes = detectAndParseBundle("bodice.fcraft", fcraftBuf);
+  assert.equal(fcRes.supported, true);
+  assert.equal(fcRes.metadata.hasInlineGeometry, true);
+  assert.equal(fcRes.metadata.has3dMesh, true);
+  assert.equal(fcRes.metadata.pieceCount, 2);
+  assert.equal(fcRes.parsed.name, "Native Bodice");
+  assert.equal(fcRes.parsed.mesh3d.triangleCount, 1);
+  assert.equal(fcRes.parsed.seamEdges.length, 1);
+
+  // 3. GLB with real BIN chunk Float32 POSITION + Uint16 indices
+  const bin = new ArrayBuffer(36 + 6);
+  const bv = new DataView(bin);
+  [0, 0, 0, 1, 0, 0, 0, 2, 0].forEach((v, i) => bv.setFloat32(i * 4, v, true));
+  [0, 1, 2].forEach((v, i) => bv.setUint16(36 + i * 2, v, true));
+  const glbWithMesh = makeGlbBinary(
+    {
+      asset: { version: "2.0", generator: "FashionCraft" },
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 6 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
+        { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+      ],
+      meshes: [{ name: "RealGarment", primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    },
+    new Uint8Array(bin)
+  );
+  const glbMeshRes = parseGlbMesh(glbWithMesh);
+  assert.equal(glbMeshRes.magicValid, true);
+  assert.ok(glbMeshRes.mesh);
+  assert.equal(glbMeshRes.mesh.vertexCount, 3);
+  assert.equal(glbMeshRes.mesh.triangleCount, 1);
+  assert.deepEqual(glbMeshRes.mesh.faceNormals[0], [0, 0, 1]);
+
+  const glbBundle = detectAndParseBundle("real.glb", glbWithMesh);
+  assert.equal(glbBundle.metadata.hasInlineGeometry, true);
+  assert.equal(glbBundle.parsed.triangleCount, 1);
+
+  // 4. Renamed native atelier.fit-maps.v1 JSON must still classify as fit_maps_telemetry
+  const renamedTelemetry = detectAndParseBundle(
+    "renamed_output.json",
+    JSON.stringify({
+      contract: "atelier.fit-maps.v1",
+      style_name: "T-shirt",
+      totals: {
+        max_stress_n_per_m: 42.2,
+        max_strain_pct: 15.3,
+        peak_pressure_kpa: 1.1153,
+        penetration_mm: 0.0,
+        flipped_normal_count: 0,
+        visual_artifacts: [],
+      },
+      images: [],
+      contact_sheet: { file: "fit_maps_contact_sheet.png", sha256: "abc" },
+    })
+  );
+  assert.equal(renamedTelemetry.format, "fit_maps_telemetry");
+  assert.equal(renamedTelemetry.parsed.totals.peak_pressure_kpa, 1.1153);
 });

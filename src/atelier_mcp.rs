@@ -519,7 +519,7 @@ fn job_index(id: &str, count: usize) -> Result<usize, String> {
         .ok_or_else(|| "Unknown job_id. Run garment_simulate first.".into())
 }
 
-fn tool_catalog() -> [Value; 5] {
+pub fn tool_catalog() -> [Value; 5] {
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
         json!({
             "name": name,

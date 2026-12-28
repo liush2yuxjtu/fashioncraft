@@ -1,13 +1,16 @@
 /**
  * FashionCraft Multi-Format Lite Viewer — Zero-Dependency Parsers (ESM)
  *
- * Works identically in Node.js (`node --test`) and browsers.
+ * Works identically in Node.js (`node --test`) and offline browsers (`file://`).
  * Supported formats:
  *   - ASCII DXF (AAMA / ASTM D6673): POLYLINE/VERTEX/SEQEND, LWPOLYLINE, LINE, BLOCK/INSERT
  *   - Wavefront OBJ: v, f (tris/quads/ngons, v/vt/vn, negative indices), g, o
- *   - JSON bundles: garment.json, seam_graph.json, fit_maps_telemetry.json, lite_viewer_bundle.json
- *   - Binary containers: .fcraft, .zprj / .zpac (CLO3D), .sproj (Style3D) via ZIP magic PK\x03\x04,
- *     and .glb via glTF binary header magic.
+ *   - Binary glTF 2.0 (.glb): real POSITION + indices mesh decoding
+ *   - Native FashionCraft (.fcraft): ZIP stored + RFC 1951 DEFLATE decompression of
+ *     project.json (2D panels/seams) and cache/x.f64 + cache/triangles.u32 (3D mesh)
+ *   - JSON bundles: fit_maps_telemetry.json (`atelier.fit-maps.v1`), garment.json,
+ *     seam_graph.json, lite_viewer_bundle.json
+ *   - Proprietary ZIP containers: .zprj / .zpac (CLO3D), .sproj (Style3D) header & entry audit
  */
 
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -42,6 +45,213 @@ function readU32LE(bytes, offset) {
       (bytes[offset + 3] << 24)) >>>
     0
   );
+}
+
+/**
+ * Pure-JS zero-dependency RFC 1951 raw DEFLATE decompressor.
+ * Used to unpack native `.fcraft` ZIP entries (`project.json`, `cache/x.f64`, `cache/triangles.u32`).
+ */
+export function inflateRaw(src, maxOutputBytes = 32 * 1024 * 1024) {
+  const bytes = toUint8Array(src);
+  let bytePos = 0;
+  let bitBuf = 0;
+  let bitCount = 0;
+
+  function needBits(n) {
+    while (bitCount < n) {
+      if (bytePos >= bytes.length) throw new Error("Unexpected EOF in DEFLATE stream");
+      bitBuf |= bytes[bytePos++] << bitCount;
+      bitCount += 8;
+    }
+  }
+
+  function readBits(n) {
+    if (n === 0) return 0;
+    needBits(n);
+    const val = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCount -= n;
+    return val;
+  }
+
+  function buildHuffman(lengths) {
+    let maxBits = 0;
+    for (let i = 0; i < lengths.length; i++) {
+      if (lengths[i] > maxBits) maxBits = lengths[i];
+    }
+    if (maxBits === 0) return { maxBits: 0, table: new Int32Array(0) };
+    const counts = new Int32Array(maxBits + 1);
+    for (let i = 0; i < lengths.length; i++) {
+      if (lengths[i] > 0) counts[lengths[i]]++;
+    }
+    const nextCode = new Int32Array(maxBits + 1);
+    let code = 0;
+    for (let bits = 1; bits <= maxBits; bits++) {
+      code = (code + counts[bits - 1]) << 1;
+      nextCode[bits] = code;
+    }
+    const tableSize = 1 << maxBits;
+    const table = new Int32Array(tableSize);
+    table.fill(-1);
+    for (let sym = 0; sym < lengths.length; sym++) {
+      const len = lengths[sym];
+      if (len === 0) continue;
+      let c = nextCode[len]++;
+      let rev = 0;
+      for (let b = 0; b < len; b++) {
+        rev = (rev << 1) | (c & 1);
+        c >>>= 1;
+      }
+      const entry = (sym << 5) | len;
+      const step = 1 << len;
+      for (let idx = rev; idx < tableSize; idx += step) {
+        table[idx] = entry;
+      }
+    }
+    return { maxBits, table };
+  }
+
+  function decodeSymbol(tree) {
+    const mask = (1 << tree.maxBits) - 1;
+    while (bitCount < tree.maxBits && bytePos < bytes.length) {
+      bitBuf |= bytes[bytePos++] << bitCount;
+      bitCount += 8;
+    }
+    const entry = tree.table[bitBuf & mask];
+    if (entry < 0) throw new Error("Invalid Huffman code in DEFLATE stream");
+    const len = entry & 31;
+    if (len > bitCount) throw new Error("Truncated Huffman symbol in DEFLATE stream");
+    bitBuf >>>= len;
+    bitCount -= len;
+    return entry >>> 5;
+  }
+
+  const FIXED_LIT_LENS = new Uint8Array(288);
+  for (let i = 0; i <= 143; i++) FIXED_LIT_LENS[i] = 8;
+  for (let i = 144; i <= 255; i++) FIXED_LIT_LENS[i] = 9;
+  for (let i = 256; i <= 279; i++) FIXED_LIT_LENS[i] = 7;
+  for (let i = 280; i <= 287; i++) FIXED_LIT_LENS[i] = 8;
+  const FIXED_DIST_LENS = new Uint8Array(32);
+  FIXED_DIST_LENS.fill(5);
+  const fixedLitTree = buildHuffman(FIXED_LIT_LENS);
+  const fixedDistTree = buildHuffman(FIXED_DIST_LENS);
+
+  const LEN_BASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258,
+  ];
+  const LEN_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 0,
+  ];
+  const DIST_BASE = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+    769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+  ];
+  const DIST_EXTRA = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13,
+  ];
+  const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+  let out = new Uint8Array(Math.max(4096, bytes.length * 3));
+  let outLen = 0;
+
+  function ensureCap(extra) {
+    const needed = outLen + extra;
+    if (needed > maxOutputBytes) throw new Error("DEFLATE output exceeds safety limit");
+    if (needed <= out.length) return;
+    let nextCap = out.length * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const grown = new Uint8Array(Math.min(nextCap, maxOutputBytes));
+    grown.set(out.subarray(0, outLen));
+    out = grown;
+  }
+
+  let bfinal = 0;
+  while (!bfinal) {
+    bfinal = readBits(1);
+    const btype = readBits(2);
+    if (btype === 0) {
+      bitBuf = 0;
+      bitCount = 0;
+      if (bytePos + 4 > bytes.length) throw new Error("Truncated stored DEFLATE block");
+      const len = bytes[bytePos] | (bytes[bytePos + 1] << 8);
+      const nlen = bytes[bytePos + 2] | (bytes[bytePos + 3] << 8);
+      bytePos += 4;
+      if ((len ^ 0xffff) !== nlen) throw new Error("Corrupt stored DEFLATE block length");
+      if (bytePos + len > bytes.length) throw new Error("Stored DEFLATE block exceeds input");
+      ensureCap(len);
+      out.set(bytes.subarray(bytePos, bytePos + len), outLen);
+      outLen += len;
+      bytePos += len;
+    } else if (btype === 1 || btype === 2) {
+      let litTree = fixedLitTree;
+      let distTree = fixedDistTree;
+      if (btype === 2) {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const clLens = new Uint8Array(19);
+        for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
+        const clTree = buildHuffman(clLens);
+        const total = hlit + hdist;
+        const codeLens = new Uint8Array(total);
+        let idx = 0;
+        while (idx < total) {
+          const sym = decodeSymbol(clTree);
+          if (sym < 16) {
+            codeLens[idx++] = sym;
+          } else if (sym === 16) {
+            if (idx === 0) throw new Error("Invalid repeat in dynamic Huffman table");
+            const rep = readBits(2) + 3;
+            const prev = codeLens[idx - 1];
+            for (let r = 0; r < rep && idx < total; r++) codeLens[idx++] = prev;
+          } else if (sym === 17) {
+            const rep = readBits(3) + 3;
+            for (let r = 0; r < rep && idx < total; r++) codeLens[idx++] = 0;
+          } else if (sym === 18) {
+            const rep = readBits(7) + 11;
+            for (let r = 0; r < rep && idx < total; r++) codeLens[idx++] = 0;
+          } else {
+            throw new Error("Unexpected code-length symbol in DEFLATE");
+          }
+        }
+        litTree = buildHuffman(codeLens.subarray(0, hlit));
+        distTree = buildHuffman(codeLens.subarray(hlit));
+      }
+
+      while (true) {
+        const sym = decodeSymbol(litTree);
+        if (sym < 256) {
+          ensureCap(1);
+          out[outLen++] = sym;
+        } else if (sym === 256) {
+          break;
+        } else {
+          const lenIdx = sym - 257;
+          if (lenIdx < 0 || lenIdx >= LEN_BASE.length) {
+            throw new Error("Invalid length symbol in DEFLATE");
+          }
+          const copyLen = LEN_BASE[lenIdx] + readBits(LEN_EXTRA[lenIdx]);
+          const distSym = decodeSymbol(distTree);
+          if (distSym < 0 || distSym >= DIST_BASE.length) {
+            throw new Error("Invalid distance symbol in DEFLATE");
+          }
+          const dist = DIST_BASE[distSym] + readBits(DIST_EXTRA[distSym]);
+          if (dist > outLen) throw new Error("DEFLATE distance exceeds output window");
+          ensureCap(copyLen);
+          for (let k = 0; k < copyLen; k++) {
+            out[outLen] = out[outLen - dist];
+            outLen++;
+          }
+        }
+      }
+    } else {
+      throw new Error("Invalid DEFLATE block type 3");
+    }
+  }
+  return out.subarray(0, outLen);
 }
 
 /**
@@ -138,14 +348,87 @@ function pointsToSvgPath(points, closed, mapFn) {
   return d.trim();
 }
 
+function finalizeMeshObject(format, name, vertices, faces, faceGroups, groups) {
+  const faceNormals = [];
+  for (let i = 0; i < faces.length; i++) {
+    const [i0, i1, i2] = faces[i];
+    const a = vertices[i0];
+    const b = vertices[i1];
+    const c = vertices[i2];
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const uz = b[2] - a[2];
+    const vx = c[0] - a[0];
+    const vy = c[1] - a[1];
+    const vz = c[2] - a[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-12) {
+      nx /= len;
+      ny /= len;
+      nz /= len;
+    } else {
+      nx = 0;
+      ny = 0;
+      nz = 1;
+    }
+    faceNormals.push([nx, ny, nz]);
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (const v of vertices) {
+    if (v[0] < minX) minX = v[0];
+    if (v[1] < minY) minY = v[1];
+    if (v[2] < minZ) minZ = v[2];
+    if (v[0] > maxX) maxX = v[0];
+    if (v[1] > maxY) maxY = v[1];
+    if (v[2] > maxZ) maxZ = v[2];
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = minY = minZ = maxX = maxY = maxZ = 0;
+  }
+
+  const dx = maxX - minX;
+  const dy = maxY - minY;
+  const dz = maxZ - minZ;
+  const center = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
+
+  return {
+    format,
+    name: name || "mesh",
+    vertices,
+    faces,
+    faceNormals,
+    faceGroups: faceGroups || faces.map(() => "default"),
+    groups: groups || ["default"],
+    vertexCount: vertices.length,
+    triangleCount: faces.length,
+    bounds: {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      size: [dx, dy, dz],
+      minX,
+      minY,
+      minZ,
+      maxX,
+      maxY,
+      maxZ,
+    },
+    center,
+  };
+}
+
 /**
  * Parse ASCII DXF into normalized 2D SVG-ready piece polylines and bounds.
- * Supports:
- *   - POLYLINE / VERTEX / SEQEND
- *   - LWPOLYLINE
- *   - LINE
- *   - BLOCK / ENDBLK and INSERT transforms
- *   - AAMA / ASTM layer mapping (1=cut, 8/14=sew, 4=notch, 7=grain)
  */
 export function parseAsciiDxf(text) {
   const raw = toText(text);
@@ -372,7 +655,6 @@ export function parseAsciiDxf(text) {
     idx++;
   }
 
-  // Build pieces from INSERT references, unreferenced named BLOCKs, and loose ENTITIES.
   const rawPieces = [];
   const usedBlockNames = new Set();
 
@@ -422,7 +704,6 @@ export function parseAsciiDxf(text) {
   if (rootEntities.length > 0) {
     const cutEntities = rootEntities.filter((e) => e.role === "cut" && e.points.length >= 3);
     if (cutEntities.length > 1 && rawPieces.length === 0) {
-      // Split loose ENTITIES by each cut contour and attach nearby sew/notch/grain lines.
       const cutBuckets = cutEntities.map((cut, i) => ({
         id: `piece_${i + 1}`,
         name: `裁片 ${i + 1}`,
@@ -468,7 +749,6 @@ export function parseAsciiDxf(text) {
     }
   }
 
-  // Compute raw bounds per piece and globally.
   let entityCount = 0;
   const piecesWithBounds = rawPieces.map((piece) => {
     const allPts = [];
@@ -489,7 +769,6 @@ export function parseAsciiDxf(text) {
 
   const globalBounds = mergeBounds(piecesWithBounds.map((p) => p.bounds));
 
-  // Normalize all piece polylines into an SVG-ready coordinate space (viewBox 0 0 640 420, Y flipped).
   const svgW = 640;
   const svgH = 420;
   const pad = 34;
@@ -555,7 +834,6 @@ export function parseObjMesh(text) {
 
   const vertices = [];
   const faces = [];
-  const faceNormals = [];
   const faceGroups = [];
   const groupSet = new Set();
   let currentGroup = "default";
@@ -596,96 +874,21 @@ export function parseObjMesh(text) {
       }
       if (poly.length < 3) continue;
       groupSet.add(currentGroup);
-      // Fan triangulation: quads -> 2 tris, n-gons -> (n - 2) tris.
       for (let k = 1; k + 1 < poly.length; k++) {
-        const i0 = poly[0];
-        const i1 = poly[k];
-        const i2 = poly[k + 1];
-        faces.push([i0, i1, i2]);
+        faces.push([poly[0], poly[k], poly[k + 1]]);
         faceGroups.push(currentGroup);
-
-        const a = vertices[i0];
-        const b = vertices[i1];
-        const c = vertices[i2];
-        const ux = b[0] - a[0];
-        const uy = b[1] - a[1];
-        const uz = b[2] - a[2];
-        const vx = c[0] - a[0];
-        const vy = c[1] - a[1];
-        const vz = c[2] - a[2];
-        let nx = uy * vz - uz * vy;
-        let ny = uz * vx - ux * vz;
-        let nz = ux * vy - uy * vx;
-        const len = Math.hypot(nx, ny, nz);
-        if (len > 1e-12) {
-          nx /= len;
-          ny /= len;
-          nz /= len;
-        } else {
-          nx = 0;
-          ny = 0;
-          nz = 1;
-        }
-        faceNormals.push([nx, ny, nz]);
       }
     }
   }
 
-  let minX = Infinity;
-  let minY = Infinity;
-  let minZ = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let maxZ = -Infinity;
-
-  for (const v of vertices) {
-    if (v[0] < minX) minX = v[0];
-    if (v[1] < minY) minY = v[1];
-    if (v[2] < minZ) minZ = v[2];
-    if (v[0] > maxX) maxX = v[0];
-    if (v[1] > maxY) maxY = v[1];
-    if (v[2] > maxZ) maxZ = v[2];
-  }
-
-  if (!Number.isFinite(minX)) {
-    minX = minY = minZ = maxX = maxY = maxZ = 0;
-  }
-
-  const dx = maxX - minX;
-  const dy = maxY - minY;
-  const dz = maxZ - minZ;
-  const center = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
-
-  return {
-    format: "obj",
-    name: objectName || "mesh",
-    vertices,
-    faces,
-    faceNormals,
-    faceGroups,
-    groups: [...groupSet],
-    vertexCount: vertices.length,
-    triangleCount: faces.length,
-    bounds: {
-      min: [minX, minY, minZ],
-      max: [maxX, maxY, maxZ],
-      size: [dx, dy, dz],
-      minX,
-      minY,
-      minZ,
-      maxX,
-      maxY,
-      maxZ,
-    },
-    center,
-  };
+  return finalizeMeshObject("obj", objectName || "mesh", vertices, faces, faceGroups, [...groupSet]);
 }
 
 /**
- * Inspect ZIP container headers (PK\x03\x04) without external dependencies.
- * Reads entry names and extracts stored (uncompressed method 0) small text entries when present.
+ * Inspect ZIP container headers (PK\x03\x04) and extract both Stored (method 0) and
+ * Deflated (method 8) entries without external dependencies.
  */
-function inspectZipContainer(bytes) {
+function inspectZipContainer(bytes, extractNamesPredicate = null) {
   const magicValid =
     bytes.length >= 4 &&
     bytes[0] === 0x50 &&
@@ -695,12 +898,46 @@ function inspectZipContainer(bytes) {
       (bytes[2] === 0x07 && bytes[3] === 0x08));
 
   const entries = [];
+  const extractedBytes = {};
   const storedTexts = {};
   if (!magicValid) {
-    return { magicValid: false, magic: null, entries, storedTexts };
+    return { magicValid: false, magic: null, entries, extractedBytes, storedTexts };
   }
 
-  // Try Central Directory first (via EOCD signature PK\x05\x06) for accurate entry listing.
+  function shouldExtract(name, uncompSize) {
+    if (uncompSize > 16 * 1024 * 1024) return false;
+    if (extractNamesPredicate) return extractNamesPredicate(name);
+    return (
+      name === "mimetype" ||
+      name.endsWith(".json") ||
+      name.endsWith(".dxf") ||
+      name.endsWith(".obj") ||
+      name === "cache/x.f64" ||
+      name === "cache/triangles.u32"
+    );
+  }
+
+  function maybeExtract(name, method, compSize, uncompSize, dataStart) {
+    if (!shouldExtract(name, uncompSize)) return;
+    if (dataStart + compSize > bytes.length) return;
+    const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
+    let payload = null;
+    if (method === 0) {
+      payload = rawSlice;
+    } else if (method === 8) {
+      try {
+        payload = inflateRaw(rawSlice, Math.max(uncompSize + 64, 16 * 1024 * 1024));
+      } catch {
+        payload = null;
+      }
+    }
+    if (!payload) return;
+    extractedBytes[name] = payload;
+    if (name === "mimetype" || name.endsWith(".json") || name.endsWith(".dxf") || name.endsWith(".obj")) {
+      storedTexts[name] = textDecoder.decode(payload);
+    }
+  }
+
   let eocdOffset = -1;
   const searchStart = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= searchStart; i--) {
@@ -739,21 +976,15 @@ function inspectZipContainer(bytes) {
       const name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
       entries.push({ name, compressionMethod: method, compressedSize: compSize, uncompressedSize: uncompSize });
 
-      // Extract small stored text/json entries (method === 0) safely.
-      if (method === 0 && uncompSize <= 262144 && localHeaderOffset + 30 <= bytes.length) {
+      if (localHeaderOffset + 30 <= bytes.length) {
         const lNameLen = readU16LE(bytes, localHeaderOffset + 26);
         const lExtraLen = readU16LE(bytes, localHeaderOffset + 28);
         const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-        if (dataStart + uncompSize <= bytes.length) {
-          if (name === "mimetype" || name.endsWith(".json") || name.endsWith(".dxf") || name.endsWith(".obj")) {
-            storedTexts[name] = textDecoder.decode(bytes.subarray(dataStart, dataStart + uncompSize));
-          }
-        }
+        maybeExtract(name, method, compSize, uncompSize, dataStart);
       }
       pos += 46 + nameLen + extraLen + commentLen;
     }
   } else if (bytes.length >= 30 && bytes[2] === 0x03 && bytes[3] === 0x04) {
-    // Fallback: parse sequential local file headers (handles minimal/streamed ZIP fixtures).
     let pos = 0;
     while (pos + 30 <= bytes.length && entries.length < 256) {
       if (
@@ -773,10 +1004,8 @@ function inspectZipContainer(bytes) {
       const name = textDecoder.decode(bytes.subarray(pos + 30, pos + 30 + nameLen));
       entries.push({ name, compressionMethod: method, compressedSize: compSize, uncompressedSize: uncompSize });
       const dataStart = pos + 30 + nameLen + extraLen;
-      if (method === 0 && compSize > 0 && compSize <= 262144 && dataStart + compSize <= bytes.length) {
-        if (name === "mimetype" || name.endsWith(".json")) {
-          storedTexts[name] = textDecoder.decode(bytes.subarray(dataStart, dataStart + compSize));
-        }
+      if (compSize > 0) {
+        maybeExtract(name, method, compSize, uncompSize, dataStart);
       }
       if (compSize === 0 && dataStart >= bytes.length) break;
       pos = dataStart + compSize;
@@ -788,47 +1017,306 @@ function inspectZipContainer(bytes) {
     magicValid: true,
     magic: "PK\\x03\\x04",
     entries,
+    extractedBytes,
     storedTexts,
   };
 }
 
 /**
- * Inspect binary glTF (.glb) header (`glTF` magic, version, total byteLength, optional JSON chunk).
+ * Decode FashionCraft native `.fcraft` 2D template panels + seams and optional cached 3D mesh.
  */
-function inspectGlbBinary(bytes) {
+function buildFcraftParsedPayload(projectDoc, extractedBytes) {
+  const template = projectDoc?.template || (Array.isArray(projectDoc?.panels) ? projectDoc : null);
+  let pattern2d = null;
+  let seamEdges = [];
+  let styleName = template?.name || projectDoc?.name || null;
+
+  if (template && Array.isArray(template.panels) && template.panels.length > 0) {
+    const rawPieces = [];
+    let cursorX = 0;
+    for (let i = 0; i < template.panels.length; i++) {
+      const panel = template.panels[i];
+      const pid = String(panel.id || `panel_${i + 1}`);
+      const pname = String(panel.name || pid);
+      let pts = [];
+      if (panel.polygon && Array.isArray(panel.polygon.points) && panel.polygon.points.length >= 3) {
+        pts = panel.polygon.points.map((pt) => {
+          if (Array.isArray(pt)) return { x: Number(pt[0]) || 0, y: Number(pt[1]) || 0 };
+          return { x: Number(pt.x) || 0, y: Number(pt.y) || 0 };
+        });
+      } else {
+        const w = Number(panel.pattern?.width) || 0.4;
+        const h = Number(panel.pattern?.height) || 0.5;
+        pts = [
+          { x: 0, y: 0 },
+          { x: w, y: 0 },
+          { x: w, y: h },
+          { x: 0, y: h },
+        ];
+      }
+      const b = computePointsBounds(pts);
+      const offsetPts = pts.map((p) => ({
+        x: (p.x - b.minX + cursorX) * 1000,
+        y: (p.y - b.minY) * 1000,
+      }));
+      cursorX += Math.max(b.width, 0.12) + 0.08;
+      const pieceBounds = computePointsBounds(offsetPts);
+      rawPieces.push({
+        id: pid,
+        name: pname,
+        bounds: pieceBounds,
+        center: {
+          x: (pieceBounds.minX + pieceBounds.maxX) / 2,
+          y: (pieceBounds.minY + pieceBounds.maxY) / 2,
+        },
+        polylines: [
+          {
+            type: "POLYLINE",
+            layer: "1",
+            role: "cut",
+            closed: true,
+            points: offsetPts,
+          },
+        ],
+      });
+    }
+
+    const globalBounds = mergeBounds(rawPieces.map((p) => p.bounds));
+    const svgW = 640;
+    const svgH = 420;
+    const pad = 34;
+    const spanX = Math.max(globalBounds.width, 1e-6);
+    const spanY = Math.max(globalBounds.height, 1e-6);
+    const scale = Math.min((svgW - pad * 2) / spanX, (svgH - pad * 2) / spanY);
+    const offsetX = (svgW - spanX * scale) / 2;
+    const offsetY = (svgH - spanY * scale) / 2;
+    const mapToSvg = (pt) => ({
+      x: offsetX + (pt.x - globalBounds.minX) * scale,
+      y: svgH - (offsetY + (pt.y - globalBounds.minY) * scale),
+    });
+
+    const pieces = rawPieces.map((piece) => {
+      const svgPolylines = piece.polylines.map((pl) => ({
+        layer: pl.layer,
+        role: pl.role,
+        closed: pl.closed,
+        d: pointsToSvgPath(pl.points, pl.closed, mapToSvg),
+      }));
+      return {
+        id: piece.id,
+        name: piece.name,
+        bounds: piece.bounds,
+        center: piece.center,
+        svgCenter: mapToSvg(piece.center),
+        polylines: piece.polylines,
+        svgPolylines,
+        cutPaths: [svgPolylines[0].d],
+        sewPaths: [],
+        notchPaths: [],
+        grainPaths: [],
+        svgPath: svgPolylines[0].d,
+      };
+    });
+
+    pattern2d = {
+      format: "fcraft",
+      units: "mm",
+      pieceCount: pieces.length,
+      entityCount: pieces.length,
+      layers: ["1"],
+      bounds: globalBounds,
+      svgViewBox: `0 0 ${svgW} ${svgH}`,
+      pieces,
+    };
+
+    if (Array.isArray(template.seams)) {
+      seamEdges = template.seams.map((s, idx) => ({
+        id: String(s.id || `seam_${idx + 1}`),
+        edge_a: s.a?.panel ? `${s.a.panel}.${s.a.edge || s.a.side || "edge"}` : "edge_a",
+        edge_b: s.b?.panel ? `${s.b.panel}.${s.b.edge || s.b.side || "edge"}` : "edge_b",
+        ease_mm: Number(s.ease_mm || 0),
+      }));
+    }
+  }
+
+  let mesh3d = null;
+  const xBytes = extractedBytes["cache/x.f64"];
+  const triBytes = extractedBytes["cache/triangles.u32"];
+  if (xBytes && triBytes && xBytes.byteLength >= 24 && triBytes.byteLength >= 12) {
+    const xv = new DataView(xBytes.buffer, xBytes.byteOffset, xBytes.byteLength);
+    const tv = new DataView(triBytes.buffer, triBytes.byteOffset, triBytes.byteLength);
+    const vertCount = Math.floor(xBytes.byteLength / 24);
+    const triCount = Math.floor(triBytes.byteLength / 12);
+    const vertices = [];
+    for (let i = 0; i < vertCount; i++) {
+      const x = xv.getFloat64(i * 24, true);
+      const y = xv.getFloat64(i * 24 + 8, true);
+      const z = xv.getFloat64(i * 24 + 16, true);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        vertices.push([x, y, z]);
+      }
+    }
+    const faces = [];
+    for (let i = 0; i < triCount; i++) {
+      const a = tv.getUint32(i * 12, true);
+      const b = tv.getUint32(i * 12 + 4, true);
+      const c = tv.getUint32(i * 12 + 8, true);
+      if (a < vertices.length && b < vertices.length && c < vertices.length) {
+        faces.push([a, b, c]);
+      }
+    }
+    if (vertices.length >= 3 && faces.length >= 1) {
+      mesh3d = finalizeMeshObject("fcraft", styleName || "fcraft_mesh", vertices, faces);
+    }
+  }
+
+  if (!pattern2d && !mesh3d && !template) return null;
+  return {
+    name: styleName || "FCRAFT 样衣",
+    template,
+    pattern2d,
+    seamEdges,
+    mesh3d,
+    panels: template?.panels || [],
+    seams: template?.seams || [],
+  };
+}
+
+/**
+ * Parse binary glTF 2.0 (.glb) header, JSON chunk, and BIN geometry chunk into a renderable mesh.
+ */
+export function parseGlbMesh(bytesOrBuf) {
+  const bytes = toUint8Array(bytesOrBuf);
   const magicValid =
     bytes.length >= 12 &&
-    bytes[0] === 0x67 && // 'g'
-    bytes[1] === 0x6c && // 'l'
-    bytes[2] === 0x54 && // 'T'
-    bytes[3] === 0x46; // 'F'
+    bytes[0] === 0x67 &&
+    bytes[1] === 0x6c &&
+    bytes[2] === 0x54 &&
+    bytes[3] === 0x46;
 
   if (!magicValid) {
-    return { magicValid: false, magic: null, version: null, byteLength: bytes.length };
+    return { magicValid: false, magic: null, version: null, byteLength: bytes.length, mesh: null };
   }
 
   const version = readU32LE(bytes, 4);
   const declaredLength = readU32LE(bytes, 8);
-  let meshCount = null;
-  let nodeCount = null;
-  let materialCount = null;
-  let generator = null;
+  let doc = null;
+  let binChunk = null;
 
-  if (bytes.length >= 20) {
-    const chunkLen = readU32LE(bytes, 12);
-    const chunkType = readU32LE(bytes, 16);
-    // 0x4E4F534A === 'JSON'
-    if (chunkType === 0x4e4f534a && 20 + chunkLen <= bytes.length) {
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const chunkLen = readU32LE(bytes, offset);
+    const chunkType = readU32LE(bytes, offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLen;
+    if (dataEnd > bytes.length) break;
+    if (chunkType === 0x4e4f534a && !doc) {
       try {
-        const jsonStr = textDecoder.decode(bytes.subarray(20, 20 + chunkLen)).trim();
-        const doc = JSON.parse(jsonStr);
-        meshCount = Array.isArray(doc.meshes) ? doc.meshes.length : 0;
-        nodeCount = Array.isArray(doc.nodes) ? doc.nodes.length : 0;
-        materialCount = Array.isArray(doc.materials) ? doc.materials.length : 0;
-        generator = doc.asset?.generator || null;
+        doc = JSON.parse(textDecoder.decode(bytes.subarray(dataStart, dataEnd)).trim());
       } catch {
-        // Malformed optional JSON chunk; still preserve valid GLB header metadata.
+        doc = null;
       }
+    } else if (chunkType === 0x004e4942 && !binChunk) {
+      binChunk = bytes.subarray(dataStart, dataEnd);
+    }
+    offset = dataEnd;
+  }
+
+  const meshCount = Array.isArray(doc?.meshes) ? doc.meshes.length : 0;
+  const nodeCount = Array.isArray(doc?.nodes) ? doc.nodes.length : 0;
+  const materialCount = Array.isArray(doc?.materials) ? doc.materials.length : 0;
+  const generator = doc?.asset?.generator || null;
+
+  let mesh = null;
+  if (doc && binChunk && Array.isArray(doc.meshes) && Array.isArray(doc.accessors) && Array.isArray(doc.bufferViews)) {
+    const view = new DataView(binChunk.buffer, binChunk.byteOffset, binChunk.byteLength);
+    const vertices = [];
+    const faces = [];
+    const faceGroups = [];
+    const groupSet = new Set();
+
+    function readPositions(accIdx) {
+      const acc = doc.accessors[accIdx];
+      if (!acc || acc.componentType !== 5126 || acc.type !== "VEC3" || acc.bufferView == null) return [];
+      const bv = doc.bufferViews[acc.bufferView];
+      if (!bv) return [];
+      const base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+      const stride = bv.byteStride || 12;
+      const out = [];
+      for (let i = 0; i < acc.count; i++) {
+        const off = base + i * stride;
+        if (off + 12 > binChunk.byteLength) break;
+        const x = view.getFloat32(off, true);
+        const y = view.getFloat32(off + 4, true);
+        const z = view.getFloat32(off + 8, true);
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          out.push([x, y, z]);
+        } else {
+          out.push([0, 0, 0]);
+        }
+      }
+      return out;
+    }
+
+    function readIndices(accIdx) {
+      const acc = doc.accessors[accIdx];
+      if (!acc || acc.bufferView == null) return null;
+      const bv = doc.bufferViews[acc.bufferView];
+      if (!bv) return null;
+      const base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+      const ct = acc.componentType;
+      const elemSize = ct === 5121 ? 1 : ct === 5123 ? 2 : ct === 5125 ? 4 : 0;
+      if (!elemSize) return null;
+      const stride = bv.byteStride || elemSize;
+      const out = [];
+      for (let i = 0; i < acc.count; i++) {
+        const off = base + i * stride;
+        if (off + elemSize > binChunk.byteLength) break;
+        if (ct === 5121) out.push(view.getUint8(off));
+        else if (ct === 5123) out.push(view.getUint16(off, true));
+        else out.push(view.getUint32(off, true));
+      }
+      return out;
+    }
+
+    for (let mi = 0; mi < doc.meshes.length; mi++) {
+      const m = doc.meshes[mi];
+      const groupName = m.name || `mesh_${mi + 1}`;
+      if (!Array.isArray(m.primitives)) continue;
+      for (const prim of m.primitives) {
+        if (prim.mode !== undefined && prim.mode !== 4) continue;
+        const posIdx = prim.attributes?.POSITION;
+        if (posIdx == null) continue;
+        const pos = readPositions(posIdx);
+        if (pos.length < 3) continue;
+        const baseVertex = vertices.length;
+        for (const p of pos) vertices.push(p);
+        groupSet.add(groupName);
+        if (prim.indices != null) {
+          const indices = readIndices(prim.indices);
+          if (indices && indices.length >= 3) {
+            for (let k = 0; k + 2 < indices.length; k += 3) {
+              const a = baseVertex + indices[k];
+              const b = baseVertex + indices[k + 1];
+              const c = baseVertex + indices[k + 2];
+              if (a < vertices.length && b < vertices.length && c < vertices.length) {
+                faces.push([a, b, c]);
+                faceGroups.push(groupName);
+              }
+            }
+          }
+        } else {
+          for (let k = 0; k + 2 < pos.length; k += 3) {
+            faces.push([baseVertex + k, baseVertex + k + 1, baseVertex + k + 2]);
+            faceGroups.push(groupName);
+          }
+        }
+      }
+    }
+
+    if (vertices.length >= 3 && faces.length >= 1) {
+      const firstMeshName = doc.meshes[0]?.name || "glb_mesh";
+      mesh = finalizeMeshObject("glb", firstMeshName, vertices, faces, faceGroups, [...groupSet]);
     }
   }
 
@@ -842,6 +1330,7 @@ function inspectGlbBinary(bytes) {
     nodeCount,
     materialCount,
     generator,
+    mesh,
   };
 }
 
@@ -850,9 +1339,11 @@ function classifyJsonBundle(filename, doc) {
   const base = lower.split("/").pop().split("\\").pop();
 
   if (
+    doc.contract === "atelier.fit-maps.v1" ||
+    doc.contract === "lite-viewer.ax.red-zone-off.v1" ||
+    (doc.totals && Array.isArray(doc.images) && doc.contact_sheet) ||
     base.includes("fit_maps_telemetry") ||
     base.includes("fit_map") ||
-    doc.contract === "lite-viewer.ax.red-zone-off.v1" ||
     doc.fit_maps ||
     doc.channels ||
     (typeof doc.red_zone_count === "number" && doc.stages) ||
@@ -916,8 +1407,8 @@ function classifyJsonBundle(filename, doc) {
 
 /**
  * Detect and parse any supported multi-format garment artifact:
- *   .dxf, .obj, .json (garment.json / seam_graph.json / fit_maps_telemetry.json / lite_viewer_bundle.json),
- *   .fcraft, .zprj / .zpac (CLO3D), .sproj (Style3D), .glb
+ *   .dxf, .obj, .json (fit_maps_telemetry.json / garment.json / seam_graph.json / lite_viewer_bundle.json),
+ *   .fcraft, .glb, .zprj / .zpac (CLO3D), .sproj (Style3D)
  */
 export function detectAndParseBundle(filename, bytesOrText) {
   const safeName = String(filename || "untitled");
@@ -1008,21 +1499,23 @@ export function detectAndParseBundle(filename, bytesOrText) {
     };
     const info = engineMap[ext];
 
-    let embeddedGarment = null;
+    let parsedPayload = null;
     if (ext === "fcraft") {
-      const jsonKey = Object.keys(zip.storedTexts).find(
-        (k) => k === "garment.json" || k === "manifest.json" || k.endsWith("/garment.json")
-      );
+      const jsonKey = ["project.json", "garment.json", "manifest.json"].find((k) =>
+        Object.prototype.hasOwnProperty.call(zip.storedTexts, k)
+      ) || Object.keys(zip.storedTexts).find((k) => k.endsWith("/garment.json") || k.endsWith("/project.json"));
       if (jsonKey) {
         try {
-          embeddedGarment = JSON.parse(zip.storedTexts[jsonKey]);
+          const doc = JSON.parse(zip.storedTexts[jsonKey]);
+          parsedPayload = buildFcraftParsedPayload(doc, zip.extractedBytes);
         } catch {
-          embeddedGarment = null;
+          parsedPayload = null;
         }
       }
     }
 
     const mimetype = zip.storedTexts.mimetype ? zip.storedTexts.mimetype.trim() : null;
+    const hasInlineGeometry = Boolean(parsedPayload && (parsedPayload.pattern2d || parsedPayload.mesh3d || parsedPayload.panels?.length));
 
     return {
       filename: baseName,
@@ -1034,20 +1527,22 @@ export function detectAndParseBundle(filename, bytesOrText) {
       magicValid: zip.magicValid,
       container: "zip",
       magic: zip.magic,
-      parsed: embeddedGarment,
+      parsed: parsedPayload,
       metadata: {
         byteLength: bytes.length,
         entryCount: zip.entries.length,
         entries: zip.entries.map((e) => e.name),
         mimetype,
-        hasInlineGeometry: Boolean(embeddedGarment),
-        requiresBridgeUnpack: !embeddedGarment,
+        hasInlineGeometry,
+        has3dMesh: Boolean(parsedPayload?.mesh3d),
+        pieceCount: parsedPayload?.pattern2d?.pieceCount || 0,
+        requiresBridgeUnpack: !hasInlineGeometry,
       },
     };
   }
 
   if (ext === "glb") {
-    const glb = inspectGlbBinary(bytes);
+    const glb = parseGlbMesh(bytes);
     return {
       filename: baseName,
       format: "glb",
@@ -1058,7 +1553,7 @@ export function detectAndParseBundle(filename, bytesOrText) {
       magicValid: glb.magicValid,
       container: "glb",
       magic: glb.magic,
-      parsed: null,
+      parsed: glb.mesh,
       metadata: {
         gltfVersion: glb.version,
         byteLength: glb.byteLength,
@@ -1067,11 +1562,13 @@ export function detectAndParseBundle(filename, bytesOrText) {
         nodeCount: glb.nodeCount,
         materialCount: glb.materialCount,
         generator: glb.generator,
+        hasInlineGeometry: Boolean(glb.mesh),
+        vertexCount: glb.mesh?.vertexCount || 0,
+        triangleCount: glb.mesh?.triangleCount || 0,
       },
     };
   }
 
-  // Fallback magic sniffing when filename has no recognized extension
   if (bytes.length >= 4 && bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46) {
     return detectAndParseBundle(`${baseName}.glb`, bytes);
   }
