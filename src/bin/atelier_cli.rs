@@ -148,6 +148,28 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Export compiled (and optionally CPU-sewn) garment mesh, seam pairs, and avatar for GPU solvers (NeDO / Newton).
+    ExportMesh {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Preset::Tshirt)]
+        preset: Preset,
+        #[arg(long)]
+        particle_distance_mm: Option<f64>,
+        /// CPU VBD sewing-closure steps before GPU handoff (default 35).
+        #[arg(long, default_value_t = 35)]
+        sew_steps: usize,
+        #[arg(long, default_value = "mannequin")]
+        avatar: String,
+        #[arg(long)]
+        avatar_obj: Option<PathBuf>,
+        #[arg(long)]
+        pose: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -372,7 +394,9 @@ fn fit_maps(
 
     let pressure = if let Some(ref pa) = external_pressure_vec {
         FitMapsPressure::VertexPa(pa)
-    } else if backend == SolverBackend::FashionCraftVbd && avatar.is_some() {
+    } else if (backend == SolverBackend::FashionCraftVbd || supplied_state_path.is_some())
+        && avatar.is_some()
+    {
         FitMapsPressure::FashionCraftOgc(&settings.contact)
     } else {
         FitMapsPressure::Unavailable
@@ -571,7 +595,135 @@ fn run(command: Command) -> Result<(), String> {
             mcp.serve(stdin.lock(), stdout.lock())
                 .map_err(|e| e.to_string())
         }
+        Command::ExportMesh {
+            out_dir,
+            input,
+            preset,
+            particle_distance_mm,
+            sew_steps,
+            avatar,
+            avatar_obj,
+            pose,
+            threads,
+        } => {
+            let tpl = load_or_preset(input.as_deref(), preset)?;
+            export_mesh(
+                &out_dir,
+                tpl,
+                particle_distance_mm,
+                sew_steps,
+                &avatar,
+                avatar_obj.as_deref(),
+                pose.as_deref(),
+                threads,
+            )
+        }
     }
+}
+
+fn write_obj(path: &Path, verts: &[DVec3], tris: &[[usize; 3]]) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(verts.len() * 32 + tris.len() * 24);
+    for v in verts {
+        let _ = writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z);
+    }
+    for &[a, b, c] in tris {
+        let _ = writeln!(out, "f {} {} {}", a + 1, b + 1, c + 1);
+    }
+    fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_mesh(
+    out_dir: &Path,
+    mut template: GarmentTemplate,
+    particle_distance_mm: Option<f64>,
+    sew_steps: usize,
+    avatar_name: &str,
+    avatar_obj: Option<&Path>,
+    pose_id: Option<&str>,
+    threads: usize,
+) -> Result<(), String> {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+    if let Some(pd_mm) = particle_distance_mm {
+        apply_particle_distance_mm(&mut template, pd_mm)?;
+    }
+    let garment = Arc::new(template.compile()?);
+    let avatar = resolve_avatar(avatar_name, avatar_obj, pose_id)?;
+    let mut state = garment.initial_state.clone();
+    let effective_pd = particle_distance_mm.unwrap_or(50.0);
+    let settings = recommended_vbd_settings(effective_pd);
+
+    let sew_frame = if sew_steps > 0 {
+        vbd_preview(
+            garment.clone(),
+            avatar.as_ref().map(|a| a.surface.as_ref()),
+            &mut state,
+            &settings,
+            sew_steps,
+            Some(0.03),
+        )
+    } else {
+        FitMapsFrame::InitialPlacement
+    };
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let garment_tris: Vec<[usize; 3]> = garment.mesh.triangles.iter().map(|t| t.vertices).collect();
+    let garment_obj = out_dir.join("garment_sewn.obj");
+    write_obj(&garment_obj, &state.x, &garment_tris)?;
+
+    let mut avatar_verts: Vec<[f64; 3]> = Vec::new();
+    let mut avatar_tris: Vec<[usize; 3]> = Vec::new();
+    let avatar_obj_out = out_dir.join("avatar.obj");
+    if let Some(ref av) = avatar {
+        write_obj(&avatar_obj_out, &av.surface.vertices, &av.surface.triangles)?;
+        avatar_verts = av.surface.vertices.iter().map(|v| v.to_array()).collect();
+        avatar_tris = av.surface.triangles.clone();
+    }
+
+    let seam_pairs: Vec<[usize; 2]> = garment
+        .seams
+        .iter()
+        .flat_map(|s| s.contact_exclusions())
+        .collect();
+    let positions: Vec<[f64; 3]> = state.x.iter().map(|v| v.to_array()).collect();
+    let export_json = out_dir.join("fashioncraft_export.json");
+    let payload = json!({
+        "schema": "atelier.mesh-export.v1",
+        "style_name": template.name,
+        "particle_distance_mm": effective_pd,
+        "avatar": avatar_obj.map(|p| p.display().to_string()).unwrap_or_else(|| avatar_name.to_owned()),
+        "pose": pose_id,
+        "sew_frame": sew_frame,
+        "time_s": state.time,
+        "vertex_count": positions.len(),
+        "triangle_count": garment_tris.len(),
+        "seam_pair_count": seam_pairs.len(),
+        "garment_positions_m": positions,
+        "garment_triangles": garment_tris,
+        "seam_vertex_pairs": seam_pairs,
+        "avatar_vertices_m": avatar_verts,
+        "avatar_triangles": avatar_tris,
+    });
+    fs::write(
+        &export_json,
+        serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", export_json.display()))?;
+
+    print_json(&json!({
+        "export_json": export_json,
+        "garment_obj": garment_obj,
+        "avatar_obj": avatar.as_ref().map(|_| avatar_obj_out),
+        "particle_distance_mm": effective_pd,
+        "vertex_count": state.x.len(),
+        "triangle_count": garment.mesh.triangles.len(),
+        "seam_pair_count": seam_pairs.len(),
+        "sew_frame": sew_frame,
+        "time_s": state.time,
+    }))
 }
 
 fn main() -> ExitCode {
