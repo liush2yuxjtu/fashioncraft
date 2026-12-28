@@ -12,6 +12,7 @@ pub mod agent_headless;
 pub mod agent_ops;
 pub mod assistant;
 pub mod atelier_bridge;
+pub mod atelier_fit_maps;
 pub mod attachments;
 pub mod authoring;
 pub mod avatar;

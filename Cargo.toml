@@ -20,6 +20,10 @@ name = "fashioncraft"
 path = "src/bin/fashioncraft.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "atelier-cli"
+path = "src/bin/atelier_cli.rs"
+
 [features]
 default = ["desktop"]
 desktop = [
