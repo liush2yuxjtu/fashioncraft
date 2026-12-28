@@ -3,264 +3,2552 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FashionCraft Multi-Format Lite Viewer</title>
+<title>FashionCraft 样衣预览</title>
 <style>
   :root {
     --bg: #F7F5F0;
+    --surface: #FAF8F4;
     --ink: #171614;
-    --muted: #6C6963;
-    --hairline: rgba(24, 23, 21, 0.10);
-    --glass: rgba(255, 255, 255, 0.82);
+    --muted: #6E6A63;
+    --hairline: rgba(24, 23, 21, 0.09);
+    --hairline-strong: rgba(24, 23, 21, 0.22);
+    --glass: rgba(255, 255, 255, 0.84);
+    --glass-hover: rgba(255, 255, 255, 0.96);
     --accent: #BD3C2F;
+    --accent-soft: rgba(189, 60, 47, 0.11);
     --ok: #2D6A4F;
     --stage-a: #F2F4F8;
     --stage-b: #E6EAF0;
   }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
+
   html, body {
-    width: 100%; min-height: 560px;
-    background: var(--bg); color: var(--ink);
-    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    width: 100%;
+    min-height: 586px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+    user-select: none;
   }
+
+  /* Slim 46px studio header — <= 3 quiet actions */
   header {
-    height: 46px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 16px; border-bottom: 1px solid var(--hairline); background: var(--bg);
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--hairline);
+    background: var(--bg);
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
-  .dot.warn { background: var(--accent); }
-  .formats { display: flex; gap: 6px; font-size: 11px; color: var(--muted); }
-  .fmt { padding: 2px 7px; border: 1px solid var(--hairline); border-radius: 999px; background: rgba(255,255,255,.55); }
-  .fmt.active { color: var(--ink); border-color: var(--ink); font-weight: 600; }
-  .actions { display: flex; gap: 8px; }
-  button, label.btn {
-    border: 1px solid var(--hairline); background: var(--glass); color: var(--ink);
-    border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .health-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .health-dot.warn { background: var(--accent); }
+
+  .style-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
+  }
+
+  .format-pill {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: rgba(255, 255, 255, 0.56);
+    white-space: nowrap;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .top-btn {
+    appearance: none;
+    border: 1px solid var(--hairline);
+    background: var(--glass);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
     backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: border-color 0.15s ease, background 0.15s ease;
+    white-space: nowrap;
   }
-  button:hover, label.btn:hover { border-color: var(--ink); }
-  main {
-    height: 520px; display: grid;
-    grid-template-columns: 68% 32%;
+  .top-btn:hover {
+    border-color: var(--hairline-strong);
+    background: var(--glass-hover);
   }
-  .pane {
-    position: relative; overflow: hidden; border-right: 1px solid var(--hairline);
-    display: flex; align-items: center; justify-content: center;
-  }
-  .side { display: grid; grid-template-rows: 1fr 1fr; height: 100%; }
-  .side .pane { border-right: none; border-bottom: 1px solid var(--hairline); cursor: pointer; }
-  .side .pane:last-child { border-bottom: none; }
-  .stage-3d { background: linear-gradient(180deg, var(--stage-a), var(--stage-b)); }
-  .stage-2d { background: var(--bg); }
-  .stage-info { background: #FAF8F4; padding: 14px; align-items: flex-start; justify-content: flex-start; flex-direction: column; gap: 8px; overflow: auto; }
-  .tag {
-    position: absolute; top: 10px; left: 12px; font-size: 11px; font-weight: 600;
-    padding: 3px 9px; border-radius: 999px; background: var(--glass);
-    border: 1px solid var(--hairline); backdrop-filter: blur(10px);
-  }
-  .capsule {
-    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 5;
-    display: flex; gap: 4px; padding: 4px; border-radius: 999px;
-    background: var(--glass); border: 1px solid var(--hairline);
-    backdrop-filter: blur(14px);
-  }
-  .capsule button { border: none; background: transparent; padding: 5px 11px; white-space: nowrap; }
-  .capsule button.on { background: var(--ink); color: #fff; }
-  svg.board { width: 92%; height: 80%; margin-bottom: 24px; }
-  .piece { fill: #FFFFFF; stroke: #171614; stroke-width: 1.8; transition: fill .15s; cursor: pointer; }
-  .piece:hover, .piece.sel { fill: rgba(189, 60, 47, 0.12); stroke: var(--accent); stroke-width: 2.3; }
-  .seam { stroke: #2D6A4F; stroke-width: 2; stroke-dasharray: 5 4; fill: none; opacity: .82; }
-  .seam.hot { stroke: var(--accent); stroke-width: 3; opacity: 1; }
-  .metric-row { width: 100%; display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--hairline); font-size: 12px; }
-  .metric-row span, .metric-row strong { white-space: nowrap; }
-  .metric-row strong { font-weight: 600; }
-  .seam-item { width: 100%; display: flex; justify-content: space-between; gap: 6px; padding: 5px 6px; border-radius: 8px; cursor: pointer; font-size: 11.5px; }
-  .seam-item strong { white-space: nowrap; }
-  .seam-item:hover, .seam-item.hot { background: rgba(189, 60, 47, 0.10); color: var(--accent); }
+
   #fileInput { display: none; }
+
+  /* Fixed/fluid pixel workspace for standalone and preview iframe layouts */
+  main {
+    height: 540px;
+    display: grid;
+    grid-template-columns: 75% 25%;
+    position: relative;
+  }
+
+  .hero-slot {
+    position: relative;
+    height: 540px;
+    border-right: 1px solid var(--hairline);
+    overflow: hidden;
+  }
+
+  .side-col {
+    display: grid;
+    grid-template-rows: 335px 205px;
+    height: 540px;
+    min-width: 0;
+  }
+
+  .dock-slot {
+    position: relative;
+    height: 335px;
+    border-bottom: 1px solid var(--hairline);
+    overflow: hidden;
+    cursor: pointer;
+  }
+
+  .dock-slot:hover .stage-tag {
+    border-color: var(--ink);
+    color: var(--ink);
+  }
+
+  /* Reusable Stage Shells (moved cleanly between heroSlot and dockSlot) */
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .stage-3d {
+    background: linear-gradient(180deg, var(--stage-a) 0%, var(--stage-b) 100%);
+  }
+
+  .stage-2d {
+    background: var(--bg);
+  }
+
+  .stage-tag {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    z-index: 4;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    pointer-events: none;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .stage.is-hero .stage-tag { color: var(--ink); }
+
+  /* Progressive disclosure legend — only visible in hero 3D when fit map != cloth */
+  .fit-legend {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 4;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    font-size: 10.5px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .stage.is-hero .fit-legend.visible { display: flex; }
+  .legend-bar {
+    width: 56px;
+    height: 5px;
+    border-radius: 999px;
+  }
+
+  /* 3D Canvas */
+  #canvas3d {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #canvas3d:active { cursor: grabbing; }
+  .stage.is-dock #canvas3d { cursor: pointer; }
+
+  /* 2D SVG Pattern Board */
+  svg.board {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  svg.board:active { cursor: grabbing; }
+  .stage.is-dock svg.board { cursor: pointer; }
+
+  .piece-path {
+    fill: #FFFFFF;
+    stroke: var(--ink);
+    stroke-width: 1.75;
+    stroke-linejoin: round;
+    transition: fill 0.14s ease, stroke 0.14s ease;
+    cursor: pointer;
+  }
+  .piece-path:hover {
+    fill: rgba(189, 60, 47, 0.08);
+    stroke: var(--accent);
+  }
+  .piece-path.sel {
+    fill: var(--accent-soft);
+    stroke: var(--accent);
+    stroke-width: 2.25;
+  }
+
+  .sew-line {
+    fill: none;
+    stroke: var(--ok);
+    stroke-width: 1.5;
+    stroke-dasharray: 5 4;
+    opacity: 0.78;
+    pointer-events: none;
+  }
+  .notch-mark {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.75;
+    pointer-events: none;
+  }
+  .grain-line {
+    fill: none;
+    stroke: rgba(23, 22, 20, 0.36);
+    stroke-width: 1.15;
+    pointer-events: none;
+  }
+
+  .seam-arc {
+    fill: none;
+    stroke: var(--ok);
+    stroke-width: 1.9;
+    stroke-dasharray: 5 4;
+    opacity: 0.76;
+    cursor: pointer;
+    transition: stroke 0.14s ease, stroke-width 0.14s ease, opacity 0.14s ease;
+  }
+  .seam-arc.hot {
+    stroke: var(--accent);
+    stroke-width: 3.1;
+    stroke-dasharray: none;
+    opacity: 1;
+  }
+
+  .piece-label {
+    fill: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+    text-anchor: middle;
+    dominant-baseline: central;
+    pointer-events: none;
+  }
+
+  /* Strictly ONE floating frosted glass capsule on the active Hero Stage */
+  .hero-capsule {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 6;
+    display: none;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 8px 24px rgba(23, 22, 20, 0.06);
+  }
+  .stage.is-hero .hero-capsule { display: flex; }
+
+  .cap-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .cap-btn:hover { background: rgba(23, 22, 20, 0.06); }
+  .cap-btn.on {
+    background: var(--ink);
+    color: #FFFFFF;
+  }
+  .cap-btn.accent-on {
+    background: var(--accent);
+    color: #FFFFFF;
+  }
+
+  .cap-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--hairline-strong);
+    margin: 0 4px;
+    flex-shrink: 0;
+  }
+
+  /* Posture Popover anchored directly above the single Hero Capsule */
+  .posture-popover {
+    position: absolute;
+    bottom: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 8;
+    display: none;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+    padding: 6px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 12px 32px rgba(23, 22, 20, 0.10);
+  }
+  .stage.is-hero .posture-popover.open { display: grid; }
+
+  .posture-opt {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .posture-opt:hover { background: rgba(23, 22, 20, 0.06); }
+  .posture-opt.on {
+    background: var(--ink);
+    color: #FFFFFF;
+  }
+
+  /* Lower-right Seam & Fit compact strip */
+  .info-pane {
+    background: var(--surface);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .info-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--hairline);
+    font-size: 12px;
+  }
+
+  .info-head-label {
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .verdict-text {
+    font-weight: 600;
+    color: var(--ok);
+    font-size: 11.5px;
+  }
+  .verdict-text.warn { color: var(--accent); }
+
+  .seam-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .seam-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    color: var(--ink);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .seam-row span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .seam-row strong {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .seam-row:hover, .seam-row.hot {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .seam-row:hover strong, .seam-row.hot strong {
+    color: var(--accent);
+  }
+
+  .info-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 6px;
+    border-top: 1px solid var(--hairline);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .info-foot strong {
+    color: var(--ink);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Quiet transient import toast (auto-hides) */
+  .toast {
+    position: fixed;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-8px);
+    z-index: 20;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(23, 22, 20, 0.88);
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    white-space: nowrap;
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* Drag-and-drop subtle outline */
+  body.drag-over main::after {
+    content: "松开以导入样衣文件";
+    position: absolute;
+    inset: 10px;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 16px;
+    border: 1.5px dashed var(--accent);
+    background: rgba(247, 245, 240, 0.88);
+    backdrop-filter: blur(8px);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+
+  @media (max-width: 720px) {
+    main {
+      height: auto;
+      grid-template-columns: 1fr;
+    }
+    .hero-slot {
+      height: 440px;
+      border-right: none;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .side-col {
+      height: auto;
+      grid-template-rows: 260px 180px;
+    }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span class="dot" id="healthDot"></span>
-    <span id="styleTitle">基础 T 恤样衣</span>
-    <div class="formats" id="formatBar">
-      <span class="fmt active" data-fmt="fcraft">FCRAFT</span>
-      <span class="fmt" data-fmt="dxf">DXF</span>
-      <span class="fmt" data-fmt="glb">GLB</span>
-      <span class="fmt" data-fmt="zprj">CLO</span>
-      <span class="fmt" data-fmt="sproj">Style3D</span>
-    </div>
+    <span class="health-dot" id="healthDot"></span>
+    <span class="style-title" id="styleTitle">基础圆领 T 恤</span>
+    <span class="format-pill" id="formatPill">样衣</span>
   </div>
   <div class="actions">
-    <label class="btn" for="fileInput">导入</label>
-    <input id="fileInput" type="file" accept=".json,.fcraft,.dxf,.obj,.glb,.zprj,.sproj" />
-    <button id="swapBtn">换主窗</button>
-    <button id="exportBtn">导出</button>
+    <label class="top-btn" for="fileInput">导入</label>
+    <input id="fileInput" type="file" accept=".fcraft,.json,.dxf,.obj,.glb,.zprj,.zpac,.sproj" />
+    <button class="top-btn" id="swapBtn" type="button">换主窗</button>
+    <button class="top-btn" id="exportBtn" type="button">导出</button>
   </div>
 </header>
 
 <main id="workspace">
-  <section class="pane stage-2d" id="heroPane">
-    <span class="tag" id="heroTag">纸样</span>
-    <svg class="board" id="patternSvg" viewBox="0 0 640 420" aria-label="2D 裁片视图"></svg>
-    <div class="capsule" id="heroCapsule">
-      <button class="on" data-mode="pattern">裁片</button>
-      <button data-mode="seams">缝线</button>
-      <button data-mode="fit">热图</button>
-    </div>
-  </section>
-  <aside class="side">
-    <section class="pane stage-3d" id="stage3dPane" title="点击换入主窗">
-      <span class="tag">试身</span>
-      <svg viewBox="0 0 260 240" width="84%" height="84%" id="drapeSvg" aria-label="3D 试身预览">
-        <defs>
-          <linearGradient id="clothGrad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#ECE7DF"/>
-            <stop offset="100%" stop-color="#CFC7BA"/>
-          </linearGradient>
-          <linearGradient id="fitGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#38A169"/>
-            <stop offset="65%" stop-color="#ECC94B"/>
-            <stop offset="100%" stop-color="#3182CE"/>
-          </linearGradient>
-        </defs>
-        <ellipse cx="130" cy="218" rx="54" ry="8" fill="rgba(23,22,20,.10)"/>
-        <path id="garmentSilhouette" d="M88,48 Q130,66 172,48 L206,82 L188,108 L170,96 L172,204 Q130,212 88,204 L90,96 L72,108 L54,82 Z" fill="url(#clothGrad)" stroke="#171614" stroke-width="1.6"/>
-        <path d="M88,48 L88,204 M172,48 L172,204" stroke="#2D6A4F" stroke-width="1.2" stroke-dasharray="4 3" opacity=".65"/>
-      </svg>
+  <div class="hero-slot" id="heroSlot">
+    <!-- 3D Stage starts in Hero -->
+    <section class="stage stage-3d is-hero" id="stage3d">
+      <span class="stage-tag">试身</span>
+      <div class="fit-legend" id="fitLegend">
+        <span id="legendLow">松</span>
+        <span class="legend-bar" id="legendBar"></span>
+        <span id="legendHigh">紧</span>
+      </div>
+      <canvas id="canvas3d" aria-label="3D 试身视图"></canvas>
+      <div class="posture-popover" id="posturePopover" role="menu" aria-label="姿态选择"></div>
+      <div class="hero-capsule" id="capsule3d" role="toolbar" aria-label="合体与姿态">
+        <button class="cap-btn on" type="button" data-fit="cloth">布料</button>
+        <button class="cap-btn" type="button" data-fit="fit">合体</button>
+        <button class="cap-btn" type="button" data-fit="stress">应力</button>
+        <button class="cap-btn" type="button" data-fit="strain">应变</button>
+        <button class="cap-btn" type="button" data-fit="pressure">压力</button>
+        <button class="cap-btn" type="button" data-fit="collision">穿模</button>
+        <span class="cap-sep" aria-hidden="true"></span>
+        <button class="cap-btn" type="button" id="postureToggleBtn">自然站 ▾</button>
+      </div>
     </section>
-    <section class="pane stage-info" id="seamPane">
-      <span class="tag" style="position:static;margin-bottom:4px;">缝合与核验</span>
-      <div class="metric-row"><span>引擎</span><strong id="solverLabel">VBD / NeDO</strong></div>
-      <div class="metric-row"><span>红区状态</span><strong id="verdictLabel" style="color:var(--ok);">通过</strong></div>
-      <div id="seamList" style="width:100%;"></div>
+  </div>
+
+  <aside class="side-col">
+    <div class="dock-slot" id="dockSlot" title="点击换入主窗">
+      <!-- 2D Pattern Board starts docked -->
+      <section class="stage stage-2d is-dock" id="stage2d">
+        <span class="stage-tag">纸样</span>
+        <svg class="board" id="patternSvg" viewBox="0 0 640 420" aria-label="2D 裁片纸样"></svg>
+        <div class="hero-capsule" id="capsule2d" role="toolbar" aria-label="纸样图层">
+          <button class="cap-btn on" type="button" data-layer="pieces">裁片</button>
+          <button class="cap-btn" type="button" data-layer="seams">缝线</button>
+          <button class="cap-btn" type="button" data-layer="grain">布纹</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="info-pane" id="infoPane">
+      <div class="info-head">
+        <span class="info-head-label">缝合核验</span>
+        <span class="verdict-text" id="verdictLabel">通过</span>
+      </div>
+      <div class="seam-list" id="seamList"></div>
+      <div class="info-foot">
+        <span id="metricTitle">合体状态</span>
+        <strong id="metricValue">自然余量</strong>
+      </div>
     </section>
   </aside>
 </main>
 
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
 <script>
-const sampleBundle = {
-  style_name: "基础 T 恤样衣",
-  primary_engine: "fashioncraft",
-  solver_handoff: { backend: "nedo_neural", particle_distance_mm: 5.0 },
-  drc_gate: { ok: true },
-  seam_graph: {
-    pieces: [
-      { piece_id: "front", name: "前片", d: "M72,56 Q128,88 184,56 L220,74 Q202,126 218,166 L212,332 Q128,342 44,332 L38,166 Q54,126 36,74 Z", cx: 128, cy: 205 },
-      { piece_id: "back", name: "后片", d: "M282,56 Q338,68 394,56 L430,74 Q414,126 428,166 L422,332 Q338,342 254,332 L248,166 Q262,126 246,74 Z", cx: 338, cy: 205 },
-      { piece_id: "sleeve_l", name: "左袖", d: "M478,96 Q536,36 594,96 L584,186 Q536,192 488,186 Z", cx: 536, cy: 132 },
-      { piece_id: "sleeve_r", name: "右袖", d: "M478,246 Q536,186 594,246 L584,336 Q536,342 488,336 Z", cx: 536, cy: 282 }
-    ],
-    seam_edges: [
-      { seam_id: "shoulder_l", edge_a: "前片.肩", edge_b: "后片.肩", ease_mm: 0.0, p1: [54, 65], p2: [264, 65] },
-      { seam_id: "side_l", edge_a: "前片.侧缝", edge_b: "后片.侧缝", ease_mm: 0.4, p1: [42, 248], p2: [252, 248] },
-      { seam_id: "armhole_l", edge_a: "前片.袖窿", edge_b: "左袖.袖山", ease_mm: 11.2, p1: [212, 120], p2: [484, 96] },
-      { seam_id: "armhole_r", edge_a: "后片.袖窿", edge_b: "右袖.袖山", ease_mm: 11.0, p1: [422, 120], p2: [484, 246] }
-    ]
+(function () {
+  "use strict";
+
+  /* =========================================================================
+   * 1. ZERO-DEPENDENCY INLINE PARSERS (mirrored with viewer/parsers.mjs)
+   * ========================================================================= */
+  var textDecoder = new TextDecoder("utf-8", { fatal: false });
+  var textEncoder = new TextEncoder();
+
+  function toUint8Array(bytesOrText) {
+    if (bytesOrText instanceof Uint8Array) return bytesOrText;
+    if (bytesOrText instanceof ArrayBuffer) return new Uint8Array(bytesOrText);
+    if (ArrayBuffer.isView(bytesOrText)) {
+      return new Uint8Array(bytesOrText.buffer, bytesOrText.byteOffset, bytesOrText.byteLength);
+    }
+    if (typeof bytesOrText === "string") return textEncoder.encode(bytesOrText);
+    return new Uint8Array(0);
   }
-};
 
-let currentBundle = sampleBundle;
-let currentMode = "pattern";
-let hotSeam = null;
-let swapped = false;
+  function toText(bytesOrText) {
+    if (typeof bytesOrText === "string") return bytesOrText;
+    return textDecoder.decode(toUint8Array(bytesOrText));
+  }
 
-function render() {
-  document.getElementById("styleTitle").textContent = currentBundle.style_name || "未命名样衣";
-  const ok = !currentBundle.drc_gate || currentBundle.drc_gate.ok !== false;
-  document.getElementById("healthDot").className = ok ? "dot" : "dot warn";
-  document.getElementById("verdictLabel").textContent = ok ? "通过" : "待修红区";
-  document.getElementById("verdictLabel").style.color = ok ? "var(--ok)" : "var(--accent)";
+  function readU16LE(bytes, offset) {
+    if (offset + 2 > bytes.length) return 0;
+    return bytes[offset] | (bytes[offset + 1] << 8);
+  }
 
-  const svg = document.getElementById("patternSvg");
-  const pieces = currentBundle.seam_graph?.pieces || [];
-  const seams = currentBundle.seam_graph?.seam_edges || [];
+  function readU32LE(bytes, offset) {
+    if (offset + 4 > bytes.length) return 0;
+    return (
+      (bytes[offset] |
+        (bytes[offset + 1] << 8) |
+        (bytes[offset + 2] << 16) |
+        (bytes[offset + 3] << 24)) >>> 0
+    );
+  }
 
-  let markup = "";
-  pieces.forEach((p, idx) => {
-    if (p.d) {
-      markup += `<g><path class="piece" d="${p.d}" data-piece="${p.piece_id}"/>` +
-        `<text x="${p.cx}" y="${p.cy}" text-anchor="middle" fill="#171614" font-size="13" font-weight="600">${p.name || p.piece_id}</text></g>`;
+  function classifyDxfLayer(layerRaw) {
+    var layer = String(layerRaw == null ? "0" : layerRaw).trim();
+    var upper = layer.toUpperCase();
+    if (layer === "1" || upper === "CUT" || upper === "BOUNDARY") return "cut";
+    if (layer === "8" || layer === "14" || upper === "SEW" || upper === "INTERNAL") return "sew";
+    if (layer === "4" || upper === "NOTCH") return "notch";
+    if (layer === "7" || upper === "GRAIN" || upper === "GRAINLINE") return "grain";
+    return "other";
+  }
+
+  function computePointsBounds(points) {
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var i = 0; i < points.length; i++) {
+      var pt = points[i];
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY, width: maxX - minX, height: maxY - minY };
+  }
+
+  function mergeBounds(list) {
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i];
+      if (!b || !Number.isFinite(b.minX)) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY, width: maxX - minX, height: maxY - minY };
+  }
+
+  function transformPoint(pt, tx, ty, sx, sy, rotDeg) {
+    var x = pt.x * sx;
+    var y = pt.y * sy;
+    if (rotDeg) {
+      var rad = (rotDeg * Math.PI) / 180;
+      var c = Math.cos(rad), s = Math.sin(rad);
+      var rx = x * c - y * s;
+      var ry = x * s + y * c;
+      x = rx;
+      y = ry;
+    }
+    return { x: x + tx, y: y + ty };
+  }
+
+  function pointsToSvgPath(points, closed, mapFn) {
+    if (!points || points.length === 0) return "";
+    var d = "";
+    for (var i = 0; i < points.length; i++) {
+      var p = mapFn ? mapFn(points[i]) : points[i];
+      d += (i === 0 ? "M" : "L") + p.x.toFixed(2) + "," + p.y.toFixed(2) + " ";
+    }
+    if (closed && points.length >= 3) d += "Z";
+    return d.trim();
+  }
+
+  function parseAsciiDxf(text) {
+    var raw = toText(text);
+    var lines = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    var pairs = [];
+    for (var i = 0; i + 1 < lines.length; i += 2) {
+      var code = parseInt(lines[i].trim(), 10);
+      if (isNaN(code)) continue;
+      pairs.push([code, lines[i + 1].trim()]);
+    }
+
+    var section = null;
+    var inBlock = false;
+    var currentBlock = null;
+    var blocks = new Map();
+    var rootEntities = [];
+    var inserts = [];
+    var layerSet = new Set();
+    var detectedUnits = "mm";
+
+    function targetList() {
+      return inBlock && currentBlock ? currentBlock.entities : rootEntities;
+    }
+
+    var idx = 0;
+    while (idx < pairs.length) {
+      var code = pairs[idx][0];
+      var val = pairs[idx][1];
+
+      if (code === 0 && val === "SECTION") {
+        idx++;
+        if (idx < pairs.length && pairs[idx][0] === 2) {
+          section = pairs[idx][1].toUpperCase();
+          idx++;
+        }
+        continue;
+      }
+      if (code === 0 && val === "ENDSEC") {
+        section = null;
+        inBlock = false;
+        currentBlock = null;
+        idx++;
+        continue;
+      }
+      if (section === "HEADER" && code === 9 && val === "$INSUNITS") {
+        idx++;
+        if (idx < pairs.length && pairs[idx][0] === 70) {
+          var u = parseInt(pairs[idx][1], 10);
+          if (u === 1) detectedUnits = "in";
+          else if (u === 4) detectedUnits = "mm";
+          else if (u === 5) detectedUnits = "cm";
+          else if (u === 6) detectedUnits = "m";
+          idx++;
+        }
+        continue;
+      }
+      if (section === "BLOCKS" && code === 0 && val === "BLOCK") {
+        inBlock = true;
+        currentBlock = { name: "", baseX: 0, baseY: 0, entities: [] };
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) {
+          var bc = pairs[idx][0], bv = pairs[idx][1];
+          if (bc === 2) currentBlock.name = bv;
+          else if (bc === 10) currentBlock.baseX = parseFloat(bv) || 0;
+          else if (bc === 20) currentBlock.baseY = parseFloat(bv) || 0;
+          idx++;
+        }
+        if (!currentBlock.name) currentBlock.name = "裁片 " + (blocks.size + 1);
+        continue;
+      }
+      if (section === "BLOCKS" && code === 0 && val === "ENDBLK") {
+        if (currentBlock) blocks.set(currentBlock.name, currentBlock);
+        inBlock = false;
+        currentBlock = null;
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) idx++;
+        continue;
+      }
+      if (code === 0 && val === "INSERT") {
+        var ins = { name: "", x: 0, y: 0, sx: 1, sy: 1, rot: 0, layer: "0" };
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) {
+          var ic = pairs[idx][0], iv = pairs[idx][1];
+          if (ic === 2) ins.name = iv;
+          else if (ic === 8) ins.layer = iv;
+          else if (ic === 10) ins.x = parseFloat(iv) || 0;
+          else if (ic === 20) ins.y = parseFloat(iv) || 0;
+          else if (ic === 41) ins.sx = parseFloat(iv) || 1;
+          else if (ic === 42) ins.sy = parseFloat(iv) || 1;
+          else if (ic === 50) ins.rot = parseFloat(iv) || 0;
+          idx++;
+        }
+        if (ins.name) inserts.push(ins);
+        continue;
+      }
+      if (code === 0 && val === "POLYLINE") {
+        var layer = "0", flags = 0, points = [];
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) {
+          var pc = pairs[idx][0], pv = pairs[idx][1];
+          if (pc === 8) layer = pv;
+          else if (pc === 70) flags = parseInt(pv, 10) || 0;
+          idx++;
+        }
+        while (idx < pairs.length) {
+          if (pairs[idx][0] === 0 && pairs[idx][1] === "VERTEX") {
+            var vx = 0, vy = 0, vLayer = layer;
+            idx++;
+            while (idx < pairs.length && pairs[idx][0] !== 0) {
+              var vc = pairs[idx][0], vv = pairs[idx][1];
+              if (vc === 8 && vv) vLayer = vv;
+              else if (vc === 10) vx = parseFloat(vv) || 0;
+              else if (vc === 20) vy = parseFloat(vv) || 0;
+              idx++;
+            }
+            if (layer === "0" && vLayer !== "0") layer = vLayer;
+            points.push({ x: vx, y: vy });
+          } else if (pairs[idx][0] === 0 && pairs[idx][1] === "SEQEND") {
+            idx++;
+            while (idx < pairs.length && pairs[idx][0] !== 0) idx++;
+            break;
+          } else {
+            break;
+          }
+        }
+        if (points.length >= 2) {
+          layerSet.add(layer);
+          var f0 = points[0], l0 = points[points.length - 1];
+          var autoClosed = points.length >= 3 && Math.hypot(f0.x - l0.x, f0.y - l0.y) < 1e-4;
+          targetList().push({
+            type: "POLYLINE",
+            layer: layer,
+            role: classifyDxfLayer(layer),
+            closed: (flags & 1) !== 0 || autoClosed,
+            points: points
+          });
+        }
+        continue;
+      }
+      if (code === 0 && val === "LWPOLYLINE") {
+        var lwLayer = "0", lwFlags = 0, lwPoints = [], pendingX = null;
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) {
+          var lc = pairs[idx][0], lv = pairs[idx][1];
+          if (lc === 8) lwLayer = lv;
+          else if (lc === 70) lwFlags = parseInt(lv, 10) || 0;
+          else if (lc === 10) {
+            if (pendingX !== null) lwPoints.push({ x: pendingX, y: 0 });
+            pendingX = parseFloat(lv) || 0;
+          } else if (lc === 20) {
+            lwPoints.push({ x: pendingX === null ? 0 : pendingX, y: parseFloat(lv) || 0 });
+            pendingX = null;
+          }
+          idx++;
+        }
+        if (pendingX !== null) lwPoints.push({ x: pendingX, y: 0 });
+        if (lwPoints.length >= 2) {
+          layerSet.add(lwLayer);
+          var lf = lwPoints[0], ll = lwPoints[lwPoints.length - 1];
+          var lwClosed = lwPoints.length >= 3 && Math.hypot(lf.x - ll.x, lf.y - ll.y) < 1e-4;
+          targetList().push({
+            type: "LWPOLYLINE",
+            layer: lwLayer,
+            role: classifyDxfLayer(lwLayer),
+            closed: (lwFlags & 1) !== 0 || lwClosed,
+            points: lwPoints
+          });
+        }
+        continue;
+      }
+      if (code === 0 && val === "LINE") {
+        var lineLayer = "0", x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        idx++;
+        while (idx < pairs.length && pairs[idx][0] !== 0) {
+          var c2 = pairs[idx][0], v2 = pairs[idx][1];
+          if (c2 === 8) lineLayer = v2;
+          else if (c2 === 10) x1 = parseFloat(v2) || 0;
+          else if (c2 === 20) y1 = parseFloat(v2) || 0;
+          else if (c2 === 11) x2 = parseFloat(v2) || 0;
+          else if (c2 === 21) y2 = parseFloat(v2) || 0;
+          idx++;
+        }
+        layerSet.add(lineLayer);
+        targetList().push({
+          type: "LINE",
+          layer: lineLayer,
+          role: classifyDxfLayer(lineLayer),
+          closed: false,
+          points: [{ x: x1, y: y1 }, { x: x2, y: y2 }]
+        });
+        continue;
+      }
+      idx++;
+    }
+
+    var rawPieces = [];
+    var usedBlockNames = new Set();
+
+    for (var ii = 0; ii < inserts.length; ii++) {
+      var insItem = inserts[ii];
+      var blk = blocks.get(insItem.name);
+      if (!blk || blk.entities.length === 0) continue;
+      usedBlockNames.add(insItem.name);
+      rawPieces.push({
+        id: "p_" + (rawPieces.length + 1),
+        name: blk.name,
+        polylines: blk.entities.map(function (ent) {
+          return {
+            type: ent.type,
+            layer: ent.layer,
+            role: ent.role,
+            closed: ent.closed,
+            points: ent.points.map(function (pt) {
+              return transformPoint(
+                { x: pt.x - blk.baseX, y: pt.y - blk.baseY },
+                insItem.x, insItem.y, insItem.sx, insItem.sy, insItem.rot
+              );
+            })
+          };
+        })
+      });
+    }
+
+    blocks.forEach(function (blk, name) {
+      if (usedBlockNames.has(name) || name.charAt(0) === "*" || blk.entities.length === 0) return;
+      rawPieces.push({
+        id: "p_" + (rawPieces.length + 1),
+        name: name,
+        polylines: blk.entities.map(function (ent) {
+          return {
+            type: ent.type,
+            layer: ent.layer,
+            role: ent.role,
+            closed: ent.closed,
+            points: ent.points.map(function (pt) {
+              return { x: pt.x - blk.baseX, y: pt.y - blk.baseY };
+            })
+          };
+        })
+      });
+    });
+
+    if (rootEntities.length > 0) {
+      var cuts = rootEntities.filter(function (e) { return e.role === "cut" && e.points.length >= 3; });
+      if (cuts.length > 1 && rawPieces.length === 0) {
+        var buckets = cuts.map(function (cut, ci) {
+          return {
+            id: "p_" + (ci + 1),
+            name: "裁片 " + (ci + 1),
+            bounds: computePointsBounds(cut.points),
+            polylines: [cut]
+          };
+        });
+        var others = rootEntities.filter(function (e) { return !(e.role === "cut" && e.points.length >= 3); });
+        for (var oi = 0; oi < others.length; oi++) {
+          var eb = computePointsBounds(others[oi].points);
+          var cx = (eb.minX + eb.maxX) / 2, cy = (eb.minY + eb.maxY) / 2;
+          var best = buckets[0], bestDist = Infinity;
+          for (var bi = 0; bi < buckets.length; bi++) {
+            var b = buckets[bi];
+            if (cx >= b.bounds.minX - 5 && cx <= b.bounds.maxX + 5 && cy >= b.bounds.minY - 5 && cy <= b.bounds.maxY + 5) {
+              best = b;
+              break;
+            }
+            var d = Math.hypot(cx - (b.bounds.minX + b.bounds.maxX) / 2, cy - (b.bounds.minY + b.bounds.maxY) / 2);
+            if (d < bestDist) { bestDist = d; best = b; }
+          }
+          best.polylines.push(others[oi]);
+        }
+        buckets.forEach(function (bk) { rawPieces.push({ id: bk.id, name: bk.name, polylines: bk.polylines }); });
+      } else {
+        rawPieces.push({
+          id: "p_" + (rawPieces.length + 1),
+          name: "裁片 " + (rawPieces.length + 1),
+          polylines: rootEntities
+        });
+      }
+    }
+
+    var entityCount = 0;
+    var piecesWithBounds = rawPieces.map(function (piece) {
+      var allPts = [];
+      for (var j = 0; j < piece.polylines.length; j++) {
+        entityCount++;
+        var pts = piece.polylines[j].points;
+        for (var k = 0; k < pts.length; k++) allPts.push(pts[k]);
+      }
+      var bounds = computePointsBounds(allPts);
+      return {
+        id: piece.id,
+        name: piece.name,
+        polylines: piece.polylines,
+        bounds: bounds,
+        center: { x: (bounds.minX + bounds.maxX) / 2, y: (bounds.minY + bounds.maxY) / 2 }
+      };
+    });
+
+    var globalBounds = mergeBounds(piecesWithBounds.map(function (p) { return p.bounds; }));
+    var svgW = 640, svgH = 420, pad = 34;
+    var spanX = Math.max(globalBounds.width, 1e-6);
+    var spanY = Math.max(globalBounds.height, 1e-6);
+    var scale = Math.min((svgW - pad * 2) / spanX, (svgH - pad * 2) / spanY);
+    var offsetX = (svgW - spanX * scale) / 2;
+    var offsetY = (svgH - spanY * scale) / 2;
+
+    function mapToSvg(pt) {
+      return {
+        x: offsetX + (pt.x - globalBounds.minX) * scale,
+        y: svgH - (offsetY + (pt.y - globalBounds.minY) * scale)
+      };
+    }
+
+    var pieces = piecesWithBounds.map(function (piece) {
+      var svgPolylines = piece.polylines.map(function (pl) {
+        return {
+          layer: pl.layer,
+          role: pl.role,
+          closed: pl.closed,
+          d: pointsToSvgPath(pl.points, pl.closed, mapToSvg)
+        };
+      });
+      var cutPaths = svgPolylines.filter(function (p) { return p.role === "cut"; }).map(function (p) { return p.d; });
+      return {
+        id: piece.id,
+        name: piece.name,
+        bounds: piece.bounds,
+        center: piece.center,
+        svgCenter: mapToSvg(piece.center),
+        polylines: piece.polylines,
+        svgPolylines: svgPolylines,
+        cutPaths: cutPaths,
+        svgPath: cutPaths[0] || (svgPolylines[0] ? svgPolylines[0].d : "")
+      };
+    });
+
+    return {
+      format: "dxf",
+      units: detectedUnits,
+      pieceCount: pieces.length,
+      entityCount: entityCount,
+      layers: Array.from(layerSet),
+      bounds: globalBounds,
+      svgViewBox: "0 0 " + svgW + " " + svgH,
+      pieces: pieces
+    };
+  }
+
+  function parseObjMesh(text) {
+    var raw = toText(text);
+    var lines = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    var vertices = [], faces = [], faceNormals = [], faceGroups = [];
+    var groupSet = new Set();
+    var currentGroup = "default", objectName = "";
+
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") continue;
+      var parts = line.split(/\s+/);
+      var cmd = parts[0];
+      if (cmd === "v" && parts.length >= 4) {
+        var x = parseFloat(parts[1]), y = parseFloat(parts[2]), z = parseFloat(parts[3]);
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) vertices.push([x, y, z]);
+      } else if (cmd === "o" && parts.length >= 2) {
+        var name = parts.slice(1).join(" ");
+        if (!objectName) objectName = name;
+        currentGroup = name;
+        groupSet.add(currentGroup);
+      } else if (cmd === "g" && parts.length >= 2) {
+        currentGroup = parts.slice(1).join(" ");
+        groupSet.add(currentGroup);
+      } else if (cmd === "f" && parts.length >= 4) {
+        var poly = [];
+        for (var j = 1; j < parts.length; j++) {
+          var token = parts[j].split("/")[0];
+          if (!token) continue;
+          var idx = parseInt(token, 10);
+          if (isNaN(idx) || idx === 0) continue;
+          idx = idx < 0 ? vertices.length + idx : idx - 1;
+          if (idx >= 0 && idx < vertices.length) poly.push(idx);
+        }
+        if (poly.length < 3) continue;
+        groupSet.add(currentGroup);
+        for (var k = 1; k + 1 < poly.length; k++) {
+          var i0 = poly[0], i1 = poly[k], i2 = poly[k + 1];
+          faces.push([i0, i1, i2]);
+          faceGroups.push(currentGroup);
+          var a = vertices[i0], b = vertices[i1], c = vertices[i2];
+          var ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+          var vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+          var nx = uy * vz - uz * vy;
+          var ny = uz * vx - ux * vz;
+          var nz = ux * vy - uy * vx;
+          var len = Math.hypot(nx, ny, nz);
+          if (len > 1e-12) faceNormals.push([nx / len, ny / len, nz / len]);
+          else faceNormals.push([0, 0, 1]);
+        }
+      }
+    }
+
+    var minX = Infinity, minY = Infinity, minZ = Infinity;
+    var maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (var vi = 0; vi < vertices.length; vi++) {
+      var v = vertices[vi];
+      if (v[0] < minX) minX = v[0];
+      if (v[1] < minY) minY = v[1];
+      if (v[2] < minZ) minZ = v[2];
+      if (v[0] > maxX) maxX = v[0];
+      if (v[1] > maxY) maxY = v[1];
+      if (v[2] > maxZ) maxZ = v[2];
+    }
+    if (!Number.isFinite(minX)) minX = minY = minZ = maxX = maxY = maxZ = 0;
+
+    return {
+      format: "obj",
+      name: objectName || "模型",
+      vertices: vertices,
+      faces: faces,
+      faceNormals: faceNormals,
+      faceGroups: faceGroups,
+      groups: Array.from(groupSet),
+      vertexCount: vertices.length,
+      triangleCount: faces.length,
+      bounds: {
+        min: [minX, minY, minZ],
+        max: [maxX, maxY, maxZ],
+        size: [maxX - minX, maxY - minY, maxZ - minZ],
+        minX: minX, minY: minY, minZ: minZ,
+        maxX: maxX, maxY: maxY, maxZ: maxZ
+      },
+      center: [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
+    };
+  }
+
+  function inspectZipContainer(bytes) {
+    var magicValid =
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
+        (bytes[2] === 0x05 && bytes[3] === 0x06) ||
+        (bytes[2] === 0x07 && bytes[3] === 0x08));
+    var entries = [];
+    var storedTexts = {};
+    if (!magicValid) return { magicValid: false, entries: entries, storedTexts: storedTexts };
+
+    var eocdOffset = -1;
+    var searchStart = Math.max(0, bytes.length - 65557);
+    for (var i = bytes.length - 22; i >= searchStart; i--) {
+      if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset >= 0) {
+      var cdSize = readU32LE(bytes, eocdOffset + 12);
+      var cdOffset = readU32LE(bytes, eocdOffset + 16);
+      var pos = cdOffset;
+      var end = Math.min(bytes.length, cdOffset + cdSize);
+      while (pos + 46 <= end && entries.length < 512) {
+        if (bytes[pos] !== 0x50 || bytes[pos + 1] !== 0x4b || bytes[pos + 2] !== 0x01 || bytes[pos + 3] !== 0x02) break;
+        var method = readU16LE(bytes, pos + 10);
+        var uncompSize = readU32LE(bytes, pos + 24);
+        var nameLen = readU16LE(bytes, pos + 28);
+        var extraLen = readU16LE(bytes, pos + 30);
+        var commentLen = readU16LE(bytes, pos + 32);
+        var localOff = readU32LE(bytes, pos + 42);
+        var name = textDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+        entries.push({ name: name, compressionMethod: method, uncompressedSize: uncompSize });
+        if (method === 0 && uncompSize <= 262144 && localOff + 30 <= bytes.length) {
+          var lName = readU16LE(bytes, localOff + 26);
+          var lExtra = readU16LE(bytes, localOff + 28);
+          var dataStart = localOff + 30 + lName + lExtra;
+          if (dataStart + uncompSize <= bytes.length && (name === "mimetype" || name.endsWith(".json"))) {
+            storedTexts[name] = textDecoder.decode(bytes.subarray(dataStart, dataStart + uncompSize));
+          }
+        }
+        pos += 46 + nameLen + extraLen + commentLen;
+      }
+    }
+    return { magicValid: true, entries: entries, storedTexts: storedTexts };
+  }
+
+  function inspectGlbBinary(bytes) {
+    var magicValid =
+      bytes.length >= 12 &&
+      bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46;
+    if (!magicValid) return { magicValid: false, version: null, meshCount: null };
+    var version = readU32LE(bytes, 4);
+    var meshCount = null;
+    if (bytes.length >= 20) {
+      var chunkLen = readU32LE(bytes, 12);
+      var chunkType = readU32LE(bytes, 16);
+      if (chunkType === 0x4e4f534a && 20 + chunkLen <= bytes.length) {
+        try {
+          var doc = JSON.parse(textDecoder.decode(bytes.subarray(20, 20 + chunkLen)).trim());
+          meshCount = Array.isArray(doc.meshes) ? doc.meshes.length : 0;
+        } catch (_) {}
+      }
+    }
+    return { magicValid: true, version: version, meshCount: meshCount };
+  }
+
+  function detectAndParseBundle(filename, bytesOrText) {
+    var safeName = String(filename || "样衣");
+    var baseName = safeName.split("/").pop().split("\\").pop();
+    var dotIdx = baseName.lastIndexOf(".");
+    var ext = dotIdx >= 0 ? baseName.slice(dotIdx + 1).toLowerCase() : "";
+    var bytes = toUint8Array(bytesOrText);
+
+    if (ext === "dxf") {
+      var dxf = parseAsciiDxf(toText(bytesOrText));
+      return { filename: baseName, format: "dxf", badge: "DXF", label: "DXF 纸样", supported: true, magicValid: true, parsed: dxf };
+    }
+    if (ext === "obj") {
+      var obj = parseObjMesh(toText(bytesOrText));
+      return { filename: baseName, format: "obj", badge: "OBJ", label: "OBJ 网格", supported: true, magicValid: true, parsed: obj };
+    }
+    if (ext === "json") {
+      try {
+        var doc = JSON.parse(toText(bytesOrText));
+        var lower = baseName.toLowerCase();
+        if (lower.indexOf("fit_map") >= 0 || doc.fit_maps || doc.channels || (typeof doc.red_zone_count === "number" && doc.stages) || (doc.stress !== undefined && doc.strain !== undefined)) {
+          return { filename: baseName, format: "fit_maps_telemetry", badge: "热图", label: "合体热图", supported: true, magicValid: true, parsed: doc };
+        }
+        if (doc.seam_graph && (doc.drc_gate || doc.solver_handoff)) {
+          return { filename: baseName, format: "lite_viewer_bundle", badge: "样衣", label: "样衣包", supported: true, magicValid: true, parsed: doc };
+        }
+        if (Array.isArray(doc.pieces) && Array.isArray(doc.seam_edges)) {
+          return { filename: baseName, format: "seam_graph", badge: "缝合", label: "缝合图", supported: true, magicValid: true, parsed: doc };
+        }
+        return { filename: baseName, format: "garment_json", badge: "样衣", label: "样衣定义", supported: true, magicValid: true, parsed: doc };
+      } catch (_) {
+        return { filename: baseName, format: "json", badge: "异常", label: "格式损坏", supported: false, magicValid: false, parsed: null };
+      }
+    }
+    if (ext === "fcraft" || ext === "zprj" || ext === "zpac" || ext === "sproj") {
+      var zip = inspectZipContainer(bytes);
+      var meta = {
+        fcraft: { format: "fcraft", badge: "FCRAFT", label: "FCRAFT 工程" },
+        zprj: { format: "zprj", badge: "CLO", label: "CLO 工程" },
+        zpac: { format: "zprj", badge: "CLO", label: "CLO 服装" },
+        sproj: { format: "sproj", badge: "Style3D", label: "Style3D 工程" }
+      }[ext];
+      var embedded = null;
+      if (ext === "fcraft") {
+        var jKey = Object.keys(zip.storedTexts).find(function (k) {
+          return k === "garment.json" || k === "manifest.json" || k.endsWith("/garment.json");
+        });
+        if (jKey) {
+          try { embedded = JSON.parse(zip.storedTexts[jKey]); } catch (_) {}
+        }
+      }
+      return {
+        filename: baseName,
+        format: meta.format,
+        badge: meta.badge,
+        label: meta.label,
+        supported: zip.magicValid,
+        magicValid: zip.magicValid,
+        parsed: embedded,
+        entryCount: zip.entries.length
+      };
+    }
+    if (ext === "glb") {
+      var glb = inspectGlbBinary(bytes);
+      return {
+        filename: baseName,
+        format: "glb",
+        badge: "GLB",
+        label: "GLB 模型",
+        supported: glb.magicValid,
+        magicValid: glb.magicValid,
+        parsed: null,
+        meshCount: glb.meshCount
+      };
+    }
+    return { filename: baseName, format: ext || "unknown", badge: "文件", label: "未支持格式", supported: false, magicValid: false, parsed: null };
+  }
+
+  /* =========================================================================
+   * 2. DEFAULT GARMENT DATA, 6 FIT CHANNELS, AND 10 POSTURES
+   * ========================================================================= */
+  var DEFAULT_BUNDLE = {
+    style_name: "基础圆领 T 恤",
+    drc_gate: { ok: true },
+    fit_telemetry: {
+      fit: { label: "合体状态", value: "自然余量" },
+      stress: { label: "肩袖峰值", value: "18.4 kPa" },
+      strain: { label: "最大拉伸", value: "4.2 %" },
+      pressure: { label: "接触压力", value: "310 Pa" },
+      collision: { label: "穿模区域", value: "0 处" },
+      cloth: { label: "合体状态", value: "自然余量" }
+    },
+    seam_graph: {
+      pieces: [
+        {
+          id: "front",
+          name: "前片",
+          d: "M76,62 Q132,96 188,62 L226,80 Q206,134 222,174 L216,338 Q132,348 48,338 L42,174 Q58,134 38,80 Z",
+          sewD: "M82,70 Q132,102 182,70 L216,86 Q198,136 213,174 L208,329 Q132,338 56,329 L51,174 Q66,136 48,86 Z",
+          grainD: "M132,118 L132,306 M128,125 L132,118 L136,125 M128,299 L132,306 L136,299",
+          notchD: "M212,130 L220,130 M44,130 L52,130 M132,336 L132,344",
+          cx: 132,
+          cy: 210
+        },
+        {
+          id: "back",
+          name: "后片",
+          d: "M284,62 Q340,74 396,62 L434,80 Q416,134 430,174 L424,338 Q340,348 256,338 L250,174 Q264,134 246,80 Z",
+          sewD: "M290,70 Q340,81 390,70 L424,86 Q408,136 421,174 L416,329 Q340,338 264,329 L259,174 Q272,136 256,86 Z",
+          grainD: "M340,108 L340,306 M336,115 L340,108 L344,115 M336,299 L340,306 L344,299",
+          notchD: "M420,130 L428,130 M252,130 L260,130 M340,336 L340,344",
+          cx: 340,
+          cy: 210
+        },
+        {
+          id: "sleeve_l",
+          name: "左袖",
+          d: "M480,100 Q538,40 596,100 L586,188 Q538,195 490,188 Z",
+          sewD: "M488,105 Q538,51 588,105 L579,181 Q538,187 497,181 Z",
+          grainD: "M538,76 L538,172 M534,83 L538,76 L542,83",
+          notchD: "M538,67 L538,75 M496,92 L502,98",
+          cx: 538,
+          cy: 136
+        },
+        {
+          id: "sleeve_r",
+          name: "右袖",
+          d: "M480,250 Q538,190 596,250 L586,338 Q538,345 490,338 Z",
+          sewD: "M488,255 Q538,201 588,255 L579,331 Q538,337 497,331 Z",
+          grainD: "M538,226 L538,322 M534,233 L538,226 L542,233",
+          notchD: "M538,217 L538,225 M580,242 L574,248",
+          cx: 538,
+          cy: 286
+        }
+      ],
+      seam_edges: [
+        { id: "shoulder", labelA: "前肩", labelB: "后肩", ease_mm: 0.0, p1: [58, 70], p2: [266, 70], zone: "shoulder" },
+        { id: "side", labelA: "前侧缝", labelB: "后侧缝", ease_mm: 0.4, p1: [46, 254], p2: [254, 254], zone: "side" },
+        { id: "armhole_l", labelA: "前袖窿", labelB: "左袖山", ease_mm: 11.2, p1: [216, 126], p2: [486, 100], zone: "armhole_l" },
+        { id: "armhole_r", labelA: "后袖窿", labelB: "右袖山", ease_mm: 11.0, p1: [426, 126], p2: [486, 250], zone: "armhole_r" }
+      ]
+    }
+  };
+
+  var FIT_MODES = {
+    cloth: { label: "布料", legend: null },
+    fit: {
+      label: "合体",
+      low: "宽松",
+      high: "偏紧",
+      gradient: "linear-gradient(90deg, #3B82C4 0%, #37A169 40%, #E8B931 74%, #BD3C2F 100%)"
+    },
+    stress: {
+      label: "应力",
+      low: "低",
+      high: "高",
+      gradient: "linear-gradient(90deg, #254F80 0%, #359CA1 42%, #E5A025 75%, #BD3C2F 100%)"
+    },
+    strain: {
+      label: "应变",
+      low: "0%",
+      high: "12%",
+      gradient: "linear-gradient(90deg, #DCE4EE 0%, #3E9E8B 44%, #E6B322 76%, #C43A2B 100%)"
+    },
+    pressure: {
+      label: "压力",
+      low: "轻",
+      high: "重",
+      gradient: "linear-gradient(90deg, #D5DFE9 0%, #6184C2 42%, #DF7558 76%, #B83227 100%)"
+    },
+    collision: {
+      label: "穿模",
+      low: "安全",
+      high: "红区",
+      gradient: "linear-gradient(90deg, #E5E1D9 0%, #E5E1D9 72%, #D92D20 100%)"
+    }
+  };
+
+  var POSTURES = [
+    { id: "stand",   label: "自然站", lZ: -0.82, lX: 0.04, rZ: -0.82, rX: 0.04, bend: 0.00, twist: 0.00, sway: 0.00, lift: 0.00, yaw: 0.00, boost: 0.00 },
+    { id: "tpose",   label: "T姿",   lZ:  0.02, lX: 0.00, rZ:  0.02, rX: 0.00, bend: 0.00, twist: 0.00, sway: 0.00, lift: 0.01, yaw: 0.00, boost: 0.14 },
+    { id: "raise",   label: "抬臂",   lZ:  0.84, lX: 0.14, rZ:  0.84, rX: 0.14, bend: -0.05, twist: 0.00, sway: 0.00, lift: 0.04, yaw: 0.00, boost: 0.34 },
+    { id: "reach",   label: "前伸",   lZ: -0.18, lX: 1.08, rZ: -0.18, rX: 1.08, bend: 0.06, twist: 0.00, sway: 0.00, lift: 0.01, yaw: 0.28, boost: 0.28 },
+    { id: "cross",   label: "抱臂",   lZ: -0.64, lX: 0.94, rZ: -0.60, rX: 0.84, bend: 0.03, twist: 0.04, sway: 0.00, lift: 0.00, yaw: 0.08, boost: 0.22 },
+    { id: "bend",    label: "弯腰",   lZ: -0.96, lX: 0.42, rZ: -0.96, rX: 0.42, bend: 0.42, twist: 0.00, sway: 0.00, lift: 0.02, yaw: 0.44, boost: 0.30 },
+    { id: "sit",     label: "坐姿",   lZ: -0.74, lX: 0.38, rZ: -0.74, rX: 0.38, bend: 0.18, twist: 0.00, sway: 0.00, lift: 0.05, yaw: 0.32, boost: 0.18 },
+    { id: "step_l",  label: "左步",   lZ: -0.76, lX: -0.44, rZ: -0.74, rX: 0.48, bend: 0.04, twist: 0.18, sway: -0.06, lift: 0.01, yaw: -0.18, boost: 0.12 },
+    { id: "step_r",  label: "右步",   lZ: -0.74, lX: 0.48, rZ: -0.76, rX: -0.44, bend: 0.04, twist: -0.18, sway: 0.06, lift: 0.01, yaw: 0.18, boost: 0.12 },
+    { id: "turn",    label: "转身",   lZ: -0.78, lX: 0.16, rZ: -0.84, rX: -0.12, bend: 0.02, twist: 0.46, sway: 0.02, lift: 0.01, yaw: 0.72, boost: 0.22 }
+  ];
+
+  /* =========================================================================
+   * 3. PARAMETRIC 3D T-SHIRT MESH BUILDER + 6-CHANNEL FIT MAP EVALUATOR
+   * ========================================================================= */
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function mixRgb(c1, c2, t) {
+    var k = clamp(t, 0, 1);
+    return [
+      Math.round(c1[0] + (c2[0] - c1[0]) * k),
+      Math.round(c1[1] + (c2[1] - c1[1]) * k),
+      Math.round(c1[2] + (c2[2] - c1[2]) * k)
+    ];
+  }
+
+  function sampleRamp(stops, t) {
+    var v = clamp(t, 0, 1);
+    for (var i = 0; i + 1 < stops.length; i++) {
+      if (v <= stops[i + 1][0]) {
+        var span = stops[i + 1][0] - stops[i][0];
+        var local = span > 1e-6 ? (v - stops[i][0]) / span : 0;
+        return mixRgb(stops[i][1], stops[i + 1][1], local);
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+
+  var RAMPS = {
+    fit: [
+      [0.00, [59, 130, 196]],
+      [0.36, [55, 161, 105]],
+      [0.72, [232, 185, 49]],
+      [0.95, [189, 60, 47]]
+    ],
+    stress: [
+      [0.00, [37, 79, 128]],
+      [0.38, [53, 156, 161]],
+      [0.72, [229, 160, 37]],
+      [0.95, [189, 60, 47]]
+    ],
+    strain: [
+      [0.00, [220, 228, 238]],
+      [0.42, [62, 158, 139]],
+      [0.74, [230, 179, 34]],
+      [0.95, [196, 58, 43]]
+    ],
+    pressure: [
+      [0.00, [213, 223, 233]],
+      [0.40, [97, 132, 194]],
+      [0.74, [223, 117, 88]],
+      [0.95, [184, 50, 39]]
+    ]
+  };
+
+  function buildParametricTshirtMesh() {
+    var vertices = [];
+    var meta = []; // { part, armSide, pivot, u, v, fit, stress, strain, pressure, collision, zone }
+    var faces = [];
+
+    // 3a. Torso shell (32 radial x 18 vertical rings)
+    var segU = 32, segV = 18;
+    var torsoBase = vertices.length;
+    for (var iv = 0; iv <= segV; iv++) {
+      var v = iv / segV; // 0 = hem, 1 = shoulder/neck
+      for (var iu = 0; iu < segU; iu++) {
+        var theta = (iu / segU) * Math.PI * 2;
+        var cosT = Math.cos(theta);
+        var sinT = Math.sin(theta); // +sinT = front (+z), -sinT = back (-z)
+
+        // Tailored silhouette profile
+        var waistDip = Math.sin(v * Math.PI) * 0.018;
+        var chestCurve = Math.exp(-Math.pow((v - 0.70) / 0.22, 2));
+        var shoulderTaper = v > 0.84 ? Math.pow((v - 0.84) / 0.16, 1.45) : 0;
+        var rx = (0.242 - waistDip + chestCurve * 0.022) * (1 - shoulderTaper * 0.56);
+        var rzFront = (0.136 - waistDip * 0.5 + chestCurve * 0.036) * (1 - shoulderTaper * 0.42);
+        var rzBack = (0.128 - waistDip * 0.5 + chestCurve * 0.016) * (1 - shoulderTaper * 0.42);
+        var rz = sinT >= 0 ? rzFront : rzBack;
+
+        // Subtle organic drape folds near hem
+        var drape = (1 - v) * (1 - v) * 0.0085 * Math.sin(theta * 5 + 0.6);
+        var x = cosT * (rx + drape);
+        var z = sinT * (rz + drape * 0.7);
+
+        // Crew neckline scoop in front, higher in back
+        var frontMask = Math.max(0, sinT);
+        var neckDip = v > 0.78 ? ((v - 0.78) / 0.22) * (0.068 * Math.pow(frontMask, 1.6) + 0.012 * Math.max(0, -sinT)) : 0;
+        var shoulderSlope = v > 0.75 ? ((v - 0.75) / 0.25) * 0.038 * Math.pow(Math.abs(cosT), 1.5) : 0;
+        var y = -0.35 + v * 0.69 - neckDip - shoulderSlope;
+
+        // Fit map realistic physical baselines
+        var chestFit = 0.34 + chestCurve * 0.28 * Math.max(0, sinT) + (v > 0.85 ? 0.18 : 0);
+        var armProximity = Math.exp(-Math.pow((v - 0.78) / 0.14, 2)) * Math.pow(Math.abs(cosT), 2.2);
+        var stressVal = clamp(0.14 + armProximity * 0.52 + (v > 0.86 ? 0.28 : 0) + chestCurve * 0.12, 0, 0.92);
+        var strainVal = clamp(0.08 + armProximity * 0.42 + chestCurve * 0.22 * Math.max(0, sinT), 0, 0.88);
+        var pressVal = clamp(0.06 + (v > 0.84 ? 0.56 : 0) + chestCurve * 0.36 * Math.max(0, sinT), 0, 0.90);
+        var collVal = clamp(armProximity * 0.42 + (v > 0.92 ? 0.22 : 0), 0, 0.68);
+
+        var zone = "body";
+        if (v > 0.84 && Math.abs(cosT) > 0.42) zone = "shoulder";
+        else if (Math.abs(cosT) > 0.88 && v < 0.70) zone = "side";
+        else if (armProximity > 0.42) zone = cosT < 0 ? "armhole_l" : "armhole_r";
+
+        vertices.push([x, y, z]);
+        meta.push({
+          part: "torso",
+          armSide: 0,
+          u: iu / segU,
+          v: v,
+          fit: clamp(chestFit, 0.08, 0.90),
+          stress: stressVal,
+          strain: strainVal,
+          pressure: pressVal,
+          collision: collVal,
+          zone: zone
+        });
+      }
+    }
+
+    for (var iv2 = 0; iv2 < segV; iv2++) {
+      for (var iu2 = 0; iu2 < segU; iu2++) {
+        var nextU = (iu2 + 1) % segU;
+        var a = torsoBase + iv2 * segU + iu2;
+        var b = torsoBase + iv2 * segU + nextU;
+        var c = torsoBase + (iv2 + 1) * segU + nextU;
+        var d = torsoBase + (iv2 + 1) * segU + iu2;
+        faces.push([a, b, c]);
+        faces.push([a, c, d]);
+      }
+    }
+
+    // 3b. Left (-1) and Right (+1) articulated sleeves
+    var slRad = 16, slLen = 8;
+    [-1, 1].forEach(function (side) {
+      var slBase = vertices.length;
+      var pivot = [side * 0.215, 0.215, 0.004];
+      for (var il = 0; il <= slLen; il++) {
+        var t = il / slLen; // 0 = armhole cap, 1 = cuff
+        var radiusY = lerp(0.094, 0.068, t);
+        var radiusZ = lerp(0.086, 0.066, t);
+        var along = t * 0.265;
+        for (var ir = 0; ir < slRad; ir++) {
+          var phi = (ir / slRad) * Math.PI * 2;
+          var dy = Math.cos(phi) * radiusY;
+          var dz = Math.sin(phi) * radiusZ;
+          // Rest pose builds sleeve extending horizontally along +side*X; posture rotates from pivot!
+          var sx = pivot[0] + side * along;
+          var sy = pivot[1] + dy - t * 0.015;
+          var sz = pivot[2] + dz;
+
+          var capFactor = Math.exp(-Math.pow(t / 0.32, 2));
+          vertices.push([sx, sy, sz]);
+          meta.push({
+            part: "sleeve",
+            armSide: side,
+            pivot: pivot,
+            armT: t,
+            u: ir / slRad,
+            v: t,
+            fit: clamp(0.32 + capFactor * 0.34, 0.12, 0.86),
+            stress: clamp(0.18 + capFactor * 0.56, 0.08, 0.92),
+            strain: clamp(0.12 + capFactor * 0.48 + (1 - t) * 0.14, 0.06, 0.88),
+            pressure: clamp(0.10 + capFactor * 0.44 * Math.max(0, Math.cos(phi)), 0.05, 0.86),
+            collision: clamp(capFactor * 0.52 * Math.max(0, -Math.cos(phi)), 0, 0.70),
+            zone: side < 0 ? "armhole_l" : "armhole_r"
+          });
+        }
+      }
+      for (var il2 = 0; il2 < slLen; il2++) {
+        for (var ir2 = 0; ir2 < slRad; ir2++) {
+          var nr = (ir2 + 1) % slRad;
+          var p0 = slBase + il2 * slRad + ir2;
+          var p1 = slBase + il2 * slRad + nr;
+          var p2 = slBase + (il2 + 1) * slRad + nr;
+          var p3 = slBase + (il2 + 1) * slRad + ir2;
+          if (side > 0) {
+            faces.push([p0, p2, p1]);
+            faces.push([p0, p3, p2]);
+          } else {
+            faces.push([p0, p1, p2]);
+            faces.push([p0, p2, p3]);
+          }
+        }
+      }
+    });
+
+    // 3c. Subtle plaster mannequin neck core (editorial depth inside crew neckline)
+    var neckBase = vertices.length;
+    var nkSeg = 18, nkRings = 4;
+    for (var nr2 = 0; nr2 <= nkRings; nr2++) {
+      var nv = nr2 / nkRings;
+      var ny = 0.255 + nv * 0.135;
+      var rad = lerp(0.086, 0.064, nv);
+      for (var nu = 0; nu < nkSeg; nu++) {
+        var ang = (nu / nkSeg) * Math.PI * 2;
+        vertices.push([Math.cos(ang) * rad, ny, Math.sin(ang) * rad * 0.92 - 0.008]);
+        meta.push({ part: "mannequin", armSide: 0, fit: 0, stress: 0, strain: 0, pressure: 0, collision: 0, zone: "none" });
+      }
+    }
+    for (var nr3 = 0; nr3 < nkRings; nr3++) {
+      for (var nu2 = 0; nu2 < nkSeg; nu2++) {
+        var nNext = (nu2 + 1) % nkSeg;
+        var a0 = neckBase + nr3 * nkSeg + nu2;
+        var b0 = neckBase + nr3 * nkSeg + nNext;
+        var c0 = neckBase + (nr3 + 1) * nkSeg + nNext;
+        var d0 = neckBase + (nr3 + 1) * nkSeg + nu2;
+        faces.push([a0, b0, c0]);
+        faces.push([a0, c0, d0]);
+      }
+    }
+
+    return { isParametric: true, vertices: vertices, meta: meta, faces: faces };
+  }
+
+  function buildObjRenderMesh(parsedObj) {
+    var b = parsedObj.bounds;
+    var cx = parsedObj.center[0], cy = parsedObj.center[1], cz = parsedObj.center[2];
+    var maxSpan = Math.max(b.size[0], b.size[1], b.size[2], 1e-6);
+    var scale = 0.78 / maxSpan;
+    var vertices = parsedObj.vertices.map(function (v) {
+      return [(v[0] - cx) * scale, (v[1] - cy) * scale, (v[2] - cz) * scale];
+    });
+    var meta = vertices.map(function (v) {
+      var ny = clamp((v[1] + 0.39) / 0.78, 0, 1);
+      var radial = clamp(Math.hypot(v[0], v[2]) / 0.34, 0, 1);
+      return {
+        part: "obj",
+        armSide: 0,
+        v: ny,
+        fit: clamp(0.26 + ny * 0.36 + radial * 0.24, 0.08, 0.92),
+        stress: clamp(0.16 + ny * 0.52 + Math.abs(v[0]) * 0.65, 0.06, 0.94),
+        strain: clamp(0.10 + radial * 0.48 + ny * 0.24, 0.05, 0.90),
+        pressure: clamp(0.12 + ny * 0.44 + Math.max(0, v[2]) * 0.8, 0.05, 0.92),
+        collision: clamp(ny > 0.82 && radial > 0.65 ? 0.82 : 0.20, 0, 0.85),
+        zone: "body"
+      };
+    });
+    // Graceful decimation stride if an imported OBJ is huge (>9000 tris) to keep software canvas silky smooth
+    var faces = parsedObj.faces;
+    if (faces.length > 9000) {
+      var step = Math.ceil(faces.length / 9000);
+      var sampled = [];
+      for (var i = 0; i < faces.length; i += step) sampled.push(faces[i]);
+      faces = sampled;
+    }
+    return { isParametric: false, vertices: vertices, meta: meta, faces: faces };
+  }
+
+  /* =========================================================================
+   * 4. APPLICATION STATE
+   * ========================================================================= */
+  var state = {
+    bundle: DEFAULT_BUNDLE,
+    dxfData: null,
+    mesh3d: buildParametricTshirtMesh(),
+    heroIs3d: true,
+    fitMode: "cloth",
+    layer2d: "pieces",
+    selectedPieceId: null,
+    hotSeamId: null,
+    hotSeamZone: null,
+    postureIdx: 0,
+    poseCur: Object.assign({}, POSTURES[0]),
+    poseFrom: Object.assign({}, POSTURES[0]),
+    poseTo: Object.assign({}, POSTURES[0]),
+    poseAnimStart: 0,
+    poseAnimating: false,
+    camYaw: -0.26,
+    camPitch: 0.14,
+    camZoom: 1.0,
+    svgZoom: 1.0,
+    svgPanX: 0,
+    svgPanY: 0,
+    telemetryBias: { fit: 0, stress: 0, strain: 0, pressure: 0, collision: 0 },
+    redZoneCount: 0,
+    rafId: 0
+  };
+
+  /* =========================================================================
+   * 5. DOM REFERENCES
+   * ========================================================================= */
+  var heroSlot = document.getElementById("heroSlot");
+  var dockSlot = document.getElementById("dockSlot");
+  var stage3d = document.getElementById("stage3d");
+  var stage2d = document.getElementById("stage2d");
+  var canvas3d = document.getElementById("canvas3d");
+  var ctx3d = canvas3d.getContext("2d");
+  var patternSvg = document.getElementById("patternSvg");
+  var fitLegend = document.getElementById("fitLegend");
+  var legendLow = document.getElementById("legendLow");
+  var legendHigh = document.getElementById("legendHigh");
+  var legendBar = document.getElementById("legendBar");
+  var capsule3d = document.getElementById("capsule3d");
+  var capsule2d = document.getElementById("capsule2d");
+  var postureToggleBtn = document.getElementById("postureToggleBtn");
+  var posturePopover = document.getElementById("posturePopover");
+  var styleTitle = document.getElementById("styleTitle");
+  var formatPill = document.getElementById("formatPill");
+  var healthDot = document.getElementById("healthDot");
+  var verdictLabel = document.getElementById("verdictLabel");
+  var seamList = document.getElementById("seamList");
+  var metricTitle = document.getElementById("metricTitle");
+  var metricValue = document.getElementById("metricValue");
+  var swapBtn = document.getElementById("swapBtn");
+  var exportBtn = document.getElementById("exportBtn");
+  var fileInput = document.getElementById("fileInput");
+  var toastEl = document.getElementById("toast");
+
+  var toastTimer = 0;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 2600);
+  }
+
+  /* =========================================================================
+   * 6. 3D SOFTWARE CANVAS RENDERER (360° orbit, zoom, 6 Fit Maps, 10 Postures)
+   * ========================================================================= */
+  function resizeCanvas() {
+    var rect = stage3d.getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = Math.max(160, Math.round(rect.width));
+    var h = Math.max(160, Math.round(rect.height));
+    if (canvas3d.width !== Math.round(w * dpr) || canvas3d.height !== Math.round(h * dpr)) {
+      canvas3d.width = Math.round(w * dpr);
+      canvas3d.height = Math.round(h * dpr);
+    }
+    ctx3d.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function deformVertex(v, m, pose) {
+    var x = v[0], y = v[1], z = v[2];
+
+    if (m.part === "sleeve" && m.pivot) {
+      var side = m.armSide;
+      var px = m.pivot[0], py = m.pivot[1], pz = m.pivot[2];
+      var lx = x - px, ly = y - py, lz = z - pz;
+      var angZ = (side < 0 ? -pose.lZ : pose.rZ);
+      var angX = (side < 0 ? pose.lX : pose.rX);
+
+      // Rotate around Z (arm raise/lower)
+      var cz = Math.cos(angZ), sz = Math.sin(angZ);
+      var rx = lx * cz - ly * sz;
+      var ry = lx * sz + ly * cz;
+      var rz = lz;
+
+      // Swing forward/back around Y axis
+      var sw = side < 0 ? angX : -angX;
+      var cy = Math.cos(sw), sy = Math.sin(sw);
+      var fx = rx * cy + rz * sy;
+      var fz = -rx * sy + rz * cy;
+
+      x = px + fx;
+      y = py + ry;
+      z = pz + fz;
+    }
+
+    // Torso bend, twist, sway, and hem lift
+    var hFactor = clamp((y + 0.35) / 0.72, 0, 1);
+    if (pose.lift) {
+      y += pose.lift * (1 - hFactor * 0.6);
+    }
+    if (pose.bend) {
+      var bAng = pose.bend * hFactor;
+      var cb = Math.cos(bAng), sb = Math.sin(bAng);
+      var yRel = y + 0.32;
+      var ny = yRel * cb - z * sb - 0.32;
+      var nz = yRel * sb + z * cb;
+      y = ny;
+      z = nz;
+    }
+    if (pose.twist) {
+      var tAng = pose.twist * hFactor;
+      var ct = Math.cos(tAng), st = Math.sin(tAng);
+      var tx = x * ct - z * st;
+      var tz = x * st + z * ct;
+      x = tx;
+      z = tz;
+    }
+    if (pose.sway) {
+      x += pose.sway * hFactor;
+    }
+
+    return [x, y, z];
+  }
+
+  function evaluateVertexColor(m, mode, pose) {
+    if (m.part === "mannequin") return [218, 214, 206];
+    if (mode === "cloth") {
+      if (state.hotSeamZone && m.zone === state.hotSeamZone) return [214, 118, 102];
+      return [238, 233, 224];
+    }
+    var boost = pose.boost || 0;
+    if (mode === "fit") {
+      var fv = clamp(m.fit + boost * 0.45 + state.telemetryBias.fit, 0, 1);
+      return sampleRamp(RAMPS.fit, fv);
+    }
+    if (mode === "stress") {
+      var sv = clamp(m.stress + boost * 0.65 + state.telemetryBias.stress, 0, 1);
+      return sampleRamp(RAMPS.stress, sv);
+    }
+    if (mode === "strain") {
+      var ev = clamp(m.strain + boost * 0.78 + state.telemetryBias.strain, 0, 1);
+      return sampleRamp(RAMPS.strain, ev);
+    }
+    if (mode === "pressure") {
+      var pv = clamp(m.pressure + boost * 0.42 + state.telemetryBias.pressure, 0, 1);
+      return sampleRamp(RAMPS.pressure, pv);
+    }
+    // collision / red-zone mode
+    var cv = clamp(m.collision + boost * 0.55 + state.telemetryBias.collision, 0, 1);
+    if (cv >= 0.74 || (state.redZoneCount > 0 && cv >= 0.58)) {
+      return [217, 45, 32];
+    }
+    return [229, 225, 217];
+  }
+
+  function render3D() {
+    resizeCanvas();
+    var rect = stage3d.getBoundingClientRect();
+    var w = rect.width;
+    var h = rect.height;
+    if (w < 10 || h < 10) return;
+
+    ctx3d.clearRect(0, 0, w, h);
+
+    // Subtle studio floor shadow ellipse
+    var cx = w * 0.5;
+    var cy = h * 0.49;
+    var minDim = Math.min(w, h);
+    var scale = minDim * 1.12 * state.camZoom;
+
+    ctx3d.save();
+    ctx3d.fillStyle = "rgba(23, 22, 20, 0.085)";
+    ctx3d.beginPath();
+    ctx3d.ellipse(cx, cy + scale * 0.37, scale * 0.24, scale * 0.032, 0, 0, Math.PI * 2);
+    ctx3d.fill();
+    ctx3d.restore();
+
+    var mesh = state.mesh3d;
+    var pose = state.poseCur;
+    var yaw = state.camYaw + (pose.yaw || 0);
+    var pitch = state.camPitch;
+    var cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
+    var cpitch = Math.cos(pitch), spitch = Math.sin(pitch);
+
+    var nVerts = mesh.vertices.length;
+    var tx = new Float32Array(nVerts);
+    var ty = new Float32Array(nVerts);
+    var tz = new Float32Array(nVerts);
+    var sx = new Float32Array(nVerts);
+    var sy = new Float32Array(nVerts);
+
+    var camDist = 2.65;
+    var fov = scale * 2.42;
+
+    for (var i = 0; i < nVerts; i++) {
+      var d = deformVertex(mesh.vertices[i], mesh.meta[i], pose);
+      // Yaw around Y
+      var x1 = d[0] * cyaw + d[2] * syaw;
+      var z1 = -d[0] * syaw + d[2] * cyaw;
+      var y1 = d[1];
+      // Pitch around X
+      var y2 = y1 * cpitch - z1 * spitch;
+      var z2 = y1 * spitch + z1 * cpitch;
+
+      tx[i] = x1;
+      ty[i] = y2;
+      tz[i] = z2;
+
+      var invZ = fov / Math.max(0.35, camDist - z2);
+      sx[i] = cx + x1 * invZ;
+      sy[i] = cy - y2 * invZ;
+    }
+
+    // Build depth-sorted draw list
+    var faces = mesh.faces;
+    var drawList = new Array(faces.length);
+    var drawCount = 0;
+
+    // Key light (studio top-right-front) + fill light (left)
+    var lx = 0.44, ly = 0.62, lz = 0.65;
+    var lLen = Math.hypot(lx, ly, lz);
+    lx /= lLen; ly /= lLen; lz /= lLen;
+
+    for (var fi = 0; fi < faces.length; fi++) {
+      var f = faces[fi];
+      var i0 = f[0], i1 = f[1], i2 = f[2];
+      var ax = tx[i0], ay = ty[i0], az = tz[i0];
+      var ux = tx[i1] - ax, uy = ty[i1] - ay, uz = tz[i1] - az;
+      var vx = tx[i2] - ax, vy = ty[i2] - ay, vz = tz[i2] - az;
+      var nx = uy * vz - uz * vy;
+      var ny = uz * vx - ux * vz;
+      var nz = ux * vy - uy * vx;
+      var nLen = Math.hypot(nx, ny, nz);
+      if (nLen < 1e-8) continue;
+      nx /= nLen; ny /= nLen; nz /= nLen;
+
+      // Two-sided cloth lighting: orient normal toward camera (+Z)
+      var insideFace = nz < 0;
+      if (insideFace) {
+        if (mesh.meta[i0].part === "mannequin") continue; // backface cull solid neck core
+        nx = -nx; ny = -ny; nz = -nz;
+      }
+
+      var zAvg = (az + tz[i1] + tz[i2]) / 3;
+      drawList[drawCount++] = {
+        i0: i0, i1: i1, i2: i2,
+        z: zAvg,
+        nx: nx, ny: ny, nz: nz,
+        inside: insideFace
+      };
+    }
+
+    drawList.length = drawCount;
+    drawList.sort(function (a, b) { return a.z - b.z; });
+
+    var mode = state.fitMode;
+    for (var di = 0; di < drawCount; di++) {
+      var tri = drawList[di];
+      var c0 = evaluateVertexColor(mesh.meta[tri.i0], mode, pose);
+      var c1 = evaluateVertexColor(mesh.meta[tri.i1], mode, pose);
+      var c2 = evaluateVertexColor(mesh.meta[tri.i2], mode, pose);
+      var r = (c0[0] + c1[0] + c2[0]) / 3;
+      var g = (c0[1] + c1[1] + c2[1]) / 3;
+      var b = (c0[2] + c1[2] + c2[2]) / 3;
+
+      var ndl = Math.max(0, tri.nx * lx + tri.ny * ly + tri.nz * lz);
+      var fill = Math.max(0, -tri.nx * 0.5 + tri.ny * 0.2 + tri.nz * 0.4) * 0.22;
+      var rim = Math.pow(1 - Math.max(0, tri.nz), 2.2) * 0.12;
+      var shade = (tri.inside ? 0.56 : 0.42) + ndl * 0.56 + fill + rim;
+
+      var fr = clamp(Math.round(r * shade), 16, 252);
+      var fg = clamp(Math.round(g * shade), 16, 252);
+      var fb = clamp(Math.round(b * shade), 16, 252);
+      var css = "rgb(" + fr + "," + fg + "," + fb + ")";
+
+      ctx3d.beginPath();
+      ctx3d.moveTo(sx[tri.i0], sy[tri.i0]);
+      ctx3d.lineTo(sx[tri.i1], sy[tri.i1]);
+      ctx3d.lineTo(sx[tri.i2], sy[tri.i2]);
+      ctx3d.closePath();
+      ctx3d.fillStyle = css;
+      ctx3d.fill();
+      // Micro-stroke eliminates hairline subpixel gaps between adjacent triangles
+      ctx3d.strokeStyle = css;
+      ctx3d.lineWidth = 0.55;
+      ctx3d.stroke();
+    }
+  }
+
+  /* =========================================================================
+   * 7. SMOOTH ON-DEMAND ANIMATION LOOP (pauses cleanly when settled or hidden)
+   * ========================================================================= */
+  function tickAnimation(now) {
+    state.rafId = 0;
+    if (document.hidden) return;
+    if (!state.poseAnimating) return;
+
+    var dur = 420;
+    var rawT = clamp((now - state.poseAnimStart) / dur, 0, 1);
+    var t = 1 - Math.pow(1 - rawT, 3); // cubic ease-out
+
+    var keys = ["lZ", "lX", "rZ", "rX", "bend", "twist", "sway", "lift", "yaw", "boost"];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      state.poseCur[k] = lerp(state.poseFrom[k], state.poseTo[k], t);
+    }
+
+    render3D();
+    updateMetricFooter();
+
+    if (rawT < 1) {
+      state.rafId = requestAnimationFrame(tickAnimation);
     } else {
-      const [x, y, w, h] = p.box || [40 + (idx % 3) * 195, 45 + Math.floor(idx / 3) * 185, 165, 155];
-      markup += `<g><rect class="piece" x="${x}" y="${y}" width="${w}" height="${h}" rx="12" data-piece="${p.piece_id}"/>` +
-        `<text x="${x + w / 2}" y="${y + h / 2}" text-anchor="middle" fill="#171614" font-size="13" font-weight="600">${p.name || p.piece_id}</text></g>`;
+      state.poseAnimating = false;
+    }
+  }
+
+  function selectPosture(idx) {
+    if (idx < 0 || idx >= POSTURES.length) return;
+    state.postureIdx = idx;
+    state.poseFrom = Object.assign({}, state.poseCur);
+    state.poseTo = Object.assign({}, POSTURES[idx]);
+    state.poseAnimStart = performance.now();
+    state.poseAnimating = true;
+    postureToggleBtn.textContent = POSTURES[idx].label + " ▾";
+    Array.from(posturePopover.children).forEach(function (el, i) {
+      el.classList.toggle("on", i === idx);
+    });
+    posturePopover.classList.remove("open");
+    if (!state.rafId) state.rafId = requestAnimationFrame(tickAnimation);
+  }
+
+  /* =========================================================================
+   * 8. INTERACTIVE 2D SVG PATTERN BOARD (zoom/pan, select, seam hover, DXF)
+   * ========================================================================= */
+  function updateSvgViewBox() {
+    var baseW = 640, baseH = 420;
+    var vw = baseW / state.svgZoom;
+    var vh = baseH / state.svgZoom;
+    var vx = (baseW - vw) / 2 - state.svgPanX;
+    var vy = (baseH - vh) / 2 - state.svgPanY;
+    patternSvg.setAttribute("viewBox", vx.toFixed(2) + " " + vy.toFixed(2) + " " + vw.toFixed(2) + " " + vh.toFixed(2));
+  }
+
+  function render2D() {
+    var html = "";
+    var showSeams = state.layer2d === "seams" || Boolean(state.hotSeamId);
+    var showGrain = state.layer2d === "grain";
+
+    if (state.dxfData && state.dxfData.pieces.length > 0) {
+      state.dxfData.pieces.forEach(function (p) {
+        var sel = state.selectedPieceId === p.id ? " sel" : "";
+        html += '<g data-piece="' + p.id + '">';
+        p.svgPolylines.forEach(function (pl) {
+          if (!pl.d) return;
+          if (pl.role === "cut" || pl.role === "other") {
+            html += '<path class="piece-path' + sel + '" d="' + pl.d + '" data-piece="' + p.id + '"/>';
+          } else if (pl.role === "sew") {
+            html += '<path class="sew-line" d="' + pl.d + '"/>';
+          } else if (pl.role === "notch") {
+            html += '<path class="notch-mark" d="' + pl.d + '"/>';
+          } else if (pl.role === "grain" && (showGrain || state.layer2d === "pieces")) {
+            html += '<path class="grain-line" d="' + pl.d + '"/>';
+          }
+        });
+        html += '<text class="piece-label" x="' + p.svgCenter.x.toFixed(1) + '" y="' + p.svgCenter.y.toFixed(1) + '">' + escapeHtml(p.name) + "</text>";
+        html += "</g>";
+      });
+    } else {
+      var pieces = (state.bundle.seam_graph && state.bundle.seam_graph.pieces) || [];
+      var seams = (state.bundle.seam_graph && state.bundle.seam_graph.seam_edges) || [];
+
+      pieces.forEach(function (p, idx) {
+        var pid = p.id || p.piece_id || ("p_" + idx);
+        var sel = state.selectedPieceId === pid ? " sel" : "";
+        var name = p.name || ("裁片 " + (idx + 1));
+        if (p.d) {
+          html += '<g data-piece="' + pid + '">';
+          html += '<path class="piece-path' + sel + '" d="' + p.d + '" data-piece="' + pid + '"/>';
+          if (showSeams && p.sewD) html += '<path class="sew-line" d="' + p.sewD + '"/>';
+          if (showGrain && p.grainD) html += '<path class="grain-line" d="' + p.grainD + '"/>';
+          if (p.notchD) html += '<path class="notch-mark" d="' + p.notchD + '"/>';
+          html += '<text class="piece-label" x="' + (p.cx || 120) + '" y="' + (p.cy || 200) + '">' + escapeHtml(name) + "</text>";
+          html += "</g>";
+        } else {
+          var col = idx % 3, row = Math.floor(idx / 3);
+          var rx = 44 + col * 194, ry = 46 + row * 174, rw = 166, rh = 148;
+          html += '<g data-piece="' + pid + '">';
+          html += '<rect class="piece-path' + sel + '" x="' + rx + '" y="' + ry + '" width="' + rw + '" height="' + rh + '" rx="12" data-piece="' + pid + '"/>';
+          html += '<text class="piece-label" x="' + (rx + rw / 2) + '" y="' + (ry + rh / 2) + '">' + escapeHtml(name) + "</text>";
+          html += "</g>";
+        }
+      });
+
+      if (showSeams) {
+        seams.forEach(function (s, idx) {
+          var sid = s.id || s.seam_id || ("s_" + idx);
+          var p1 = s.p1 || [120, 88 + idx * 54];
+          var p2 = s.p2 || [320, 88 + idx * 54];
+          var mx = (p1[0] + p2[0]) / 2;
+          var my = Math.min(p1[1], p2[1]) - 28;
+          var hot = state.hotSeamId === sid ? " hot" : "";
+          html += '<path class="seam-arc' + hot + '" data-seam="' + sid + '" data-zone="' + (s.zone || "") + '" d="M' + p1[0] + "," + p1[1] + " Q" + mx + "," + my + " " + p2[0] + "," + p2[1] + '"/>';
+        });
+      }
+    }
+
+    patternSvg.innerHTML = html;
+    updateSvgViewBox();
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  /* =========================================================================
+   * 9. SEAM PANEL, LEGEND & METRIC SYNC
+   * ========================================================================= */
+  function updateFitLegend() {
+    var cfg = FIT_MODES[state.fitMode];
+    if (cfg && cfg.gradient) {
+      legendLow.textContent = cfg.low;
+      legendHigh.textContent = cfg.high;
+      legendBar.style.background = cfg.gradient;
+      fitLegend.classList.add("visible");
+    } else {
+      fitLegend.classList.remove("visible");
+    }
+  }
+
+  function updateMetricFooter() {
+    var tel = (state.bundle && state.bundle.fit_telemetry) || DEFAULT_BUNDLE.fit_telemetry;
+    var boost = state.poseCur.boost || 0;
+    if (state.fitMode === "stress") {
+      metricTitle.textContent = "肩袖峰值";
+      metricValue.textContent = (18.4 + boost * 24 + state.telemetryBias.stress * 20).toFixed(1) + " kPa";
+    } else if (state.fitMode === "strain") {
+      metricTitle.textContent = "最大拉伸";
+      metricValue.textContent = (4.2 + boost * 11 + state.telemetryBias.strain * 10).toFixed(1) + " %";
+    } else if (state.fitMode === "pressure") {
+      metricTitle.textContent = "接触压力";
+      metricValue.textContent = Math.round(310 + boost * 280 + state.telemetryBias.pressure * 220) + " Pa";
+    } else if (state.fitMode === "collision") {
+      metricTitle.textContent = "穿模区域";
+      var cnt = state.redZoneCount + (boost >= 0.30 ? 1 : 0);
+      metricValue.textContent = cnt + " 处";
+    } else {
+      var item = tel[state.fitMode] || tel.fit;
+      metricTitle.textContent = item.label;
+      metricValue.textContent = item.value;
+    }
+  }
+
+  function renderSeamPanel() {
+    styleTitle.textContent = state.bundle.style_name || "未命名样衣";
+    var ok = (!state.bundle.drc_gate || state.bundle.drc_gate.ok !== false) && state.redZoneCount === 0;
+    healthDot.className = ok ? "health-dot" : "health-dot warn";
+    verdictLabel.textContent = ok ? "通过" : "待修红区";
+    verdictLabel.className = ok ? "verdict-text" : "verdict-text warn";
+
+    var seams = (state.bundle.seam_graph && state.bundle.seam_graph.seam_edges) || [];
+    if (seams.length === 0 && state.dxfData) {
+      seamList.innerHTML = state.dxfData.pieces.map(function (p) {
+        var sel = state.selectedPieceId === p.id ? " hot" : "";
+        return '<div class="seam-row' + sel + '" data-dxf-piece="' + p.id + '"><span>' +
+          escapeHtml(p.name) + "</span><strong>" +
+          Math.round(p.bounds.width) + "×" + Math.round(p.bounds.height) + "</strong></div>";
+      }).join("");
+    } else {
+      seamList.innerHTML = seams.map(function (s, idx) {
+        var sid = s.id || s.seam_id || ("s_" + idx);
+        var labelA = s.labelA || humanizeEdge(s.edge_a);
+        var labelB = s.labelB || humanizeEdge(s.edge_b);
+        var ease = Number(s.ease_mm || 0);
+        var hot = state.hotSeamId === sid ? " hot" : "";
+        return '<div class="seam-row' + hot + '" data-seam="' + sid + '" data-zone="' + (s.zone || "") + '">' +
+          "<span>" + escapeHtml(labelA + " ↔ " + labelB) + "</span>" +
+          "<strong>" + (ease >= 0 ? "+" : "") + ease.toFixed(1) + " mm</strong></div>";
+      }).join("");
+    }
+    updateMetricFooter();
+  }
+
+  function humanizeEdge(raw) {
+    if (!raw) return "缝边";
+    return String(raw).replace(/_/g, " ").replace(/\./g, "·");
+  }
+
+  function swapHero() {
+    state.heroIs3d = !state.heroIs3d;
+    posturePopover.classList.remove("open");
+    if (state.heroIs3d) {
+      heroSlot.appendChild(stage3d);
+      dockSlot.appendChild(stage2d);
+      stage3d.classList.add("is-hero");
+      stage3d.classList.remove("is-dock");
+      stage2d.classList.add("is-dock");
+      stage2d.classList.remove("is-hero");
+    } else {
+      heroSlot.appendChild(stage2d);
+      dockSlot.appendChild(stage3d);
+      stage2d.classList.add("is-hero");
+      stage2d.classList.remove("is-dock");
+      stage3d.classList.add("is-dock");
+      stage3d.classList.remove("is-hero");
+    }
+    updateFitLegend();
+    render3D();
+    render2D();
+  }
+
+  /* =========================================================================
+   * 10. INTERACTION BINDINGS
+   * ========================================================================= */
+  // Build 10-posture grid buttons inside popover
+  POSTURES.forEach(function (p, idx) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "posture-opt" + (idx === 0 ? " on" : "");
+    btn.textContent = p.label;
+    btn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      selectPosture(idx);
+    });
+    posturePopover.appendChild(btn);
+  });
+
+  // Hero 3D Capsule: 6 Fit Map channels + Posture popover trigger
+  capsule3d.addEventListener("click", function (e) {
+    e.stopPropagation();
+    var target = e.target;
+    if (target.id === "postureToggleBtn") {
+      posturePopover.classList.toggle("open");
+      return;
+    }
+    var fit = target.getAttribute("data-fit");
+    if (!fit) return;
+    state.fitMode = fit;
+    posturePopover.classList.remove("open");
+    capsule3d.querySelectorAll("[data-fit]").forEach(function (b) {
+      var active = b.getAttribute("data-fit") === fit;
+      b.classList.toggle("on", active && fit !== "collision");
+      b.classList.toggle("accent-on", active && fit === "collision");
+    });
+    updateFitLegend();
+    updateMetricFooter();
+    render3D();
+  });
+
+  // Hero 2D Capsule: Pattern layers
+  capsule2d.addEventListener("click", function (e) {
+    e.stopPropagation();
+    var layer = e.target.getAttribute("data-layer");
+    if (!layer) return;
+    state.layer2d = layer;
+    capsule2d.querySelectorAll("[data-layer]").forEach(function (b) {
+      b.classList.toggle("on", b.getAttribute("data-layer") === layer);
+    });
+    render2D();
+  });
+
+  document.addEventListener("click", function () {
+    posturePopover.classList.remove("open");
+  });
+
+  // Swap Hero via button or clicking docked pane
+  swapBtn.addEventListener("click", swapHero);
+  dockSlot.addEventListener("click", function () {
+    swapHero();
+  });
+
+  // 3D Canvas direct manipulation (drag 360° orbit, wheel zoom, dblclick reset)
+  var dragging3d = false, drag3dMoved = false, last3dX = 0, last3dY = 0;
+  canvas3d.addEventListener("pointerdown", function (e) {
+    if (!state.heroIs3d) return;
+    dragging3d = true;
+    drag3dMoved = false;
+    last3dX = e.clientX;
+    last3dY = e.clientY;
+    canvas3d.setPointerCapture(e.pointerId);
+  });
+  canvas3d.addEventListener("pointermove", function (e) {
+    if (!dragging3d) return;
+    var dx = e.clientX - last3dX;
+    var dy = e.clientY - last3dY;
+    if (Math.hypot(dx, dy) > 2) drag3dMoved = true;
+    last3dX = e.clientX;
+    last3dY = e.clientY;
+    state.camYaw += dx * 0.011;
+    state.camPitch = clamp(state.camPitch + dy * 0.008, -0.95, 1.05);
+    render3D();
+  });
+  canvas3d.addEventListener("pointerup", function (e) {
+    if (!dragging3d) return;
+    dragging3d = false;
+    try { canvas3d.releasePointerCapture(e.pointerId); } catch (_) {}
+  });
+  canvas3d.addEventListener("wheel", function (e) {
+    if (!state.heroIs3d) return;
+    e.preventDefault();
+    var factor = e.deltaY > 0 ? 0.92 : 1.08;
+    state.camZoom = clamp(state.camZoom * factor, 0.62, 2.35);
+    render3D();
+  }, { passive: false });
+  canvas3d.addEventListener("dblclick", function () {
+    if (!state.heroIs3d) return;
+    state.camYaw = -0.26;
+    state.camPitch = 0.14;
+    state.camZoom = 1.0;
+    render3D();
+  });
+
+  // 2D SVG Board direct manipulation (pan, zoom, piece click, seam hover)
+  var dragging2d = false, moved2d = false, last2dX = 0, last2dY = 0;
+  patternSvg.addEventListener("pointerdown", function (e) {
+    if (state.heroIs3d) return;
+    dragging2d = true;
+    moved2d = false;
+    last2dX = e.clientX;
+    last2dY = e.clientY;
+    patternSvg.setPointerCapture(e.pointerId);
+  });
+  patternSvg.addEventListener("pointermove", function (e) {
+    if (!dragging2d) return;
+    var dx = e.clientX - last2dX;
+    var dy = e.clientY - last2dY;
+    if (Math.hypot(dx, dy) > 3) moved2d = true;
+    last2dX = e.clientX;
+    last2dY = e.clientY;
+    var rect = patternSvg.getBoundingClientRect();
+    var scaleX = (640 / state.svgZoom) / Math.max(rect.width, 1);
+    var scaleY = (420 / state.svgZoom) / Math.max(rect.height, 1);
+    state.svgPanX += dx * scaleX;
+    state.svgPanY += dy * scaleY;
+    updateSvgViewBox();
+  });
+  patternSvg.addEventListener("pointerup", function (e) {
+    if (!dragging2d) return;
+    dragging2d = false;
+    try { patternSvg.releasePointerCapture(e.pointerId); } catch (_) {}
+  });
+  patternSvg.addEventListener("wheel", function (e) {
+    if (state.heroIs3d) return;
+    e.preventDefault();
+    var factor = e.deltaY > 0 ? 0.90 : 1.11;
+    state.svgZoom = clamp(state.svgZoom * factor, 0.6, 4.2);
+    updateSvgViewBox();
+  }, { passive: false });
+  patternSvg.addEventListener("dblclick", function () {
+    if (state.heroIs3d) return;
+    state.svgZoom = 1.0;
+    state.svgPanX = 0;
+    state.svgPanY = 0;
+    updateSvgViewBox();
+  });
+  patternSvg.addEventListener("click", function (e) {
+    if (state.heroIs3d || moved2d) return;
+    var pid = e.target.getAttribute("data-piece");
+    state.selectedPieceId = pid && pid === state.selectedPieceId ? null : (pid || null);
+    render2D();
+    renderSeamPanel();
+  });
+  patternSvg.addEventListener("mouseover", function (e) {
+    var sid = e.target.getAttribute("data-seam");
+    if (!sid) return;
+    state.hotSeamId = sid;
+    state.hotSeamZone = e.target.getAttribute("data-zone") || null;
+    render2D();
+    renderSeamPanel();
+    render3D();
+  });
+  patternSvg.addEventListener("mouseout", function (e) {
+    if (!e.target.getAttribute("data-seam")) return;
+    state.hotSeamId = null;
+    state.hotSeamZone = null;
+    render2D();
+    renderSeamPanel();
+    render3D();
+  });
+
+  // Seam list hover/click delegation
+  seamList.addEventListener("mouseover", function (e) {
+    var row = e.target.closest(".seam-row");
+    if (!row) return;
+    var sid = row.getAttribute("data-seam");
+    if (sid) {
+      state.hotSeamId = sid;
+      state.hotSeamZone = row.getAttribute("data-zone") || null;
+      render2D();
+      renderSeamPanel();
+      render3D();
+    }
+  });
+  seamList.addEventListener("mouseleave", function () {
+    if (!state.hotSeamId) return;
+    state.hotSeamId = null;
+    state.hotSeamZone = null;
+    render2D();
+    renderSeamPanel();
+    render3D();
+  });
+  seamList.addEventListener("click", function (e) {
+    var row = e.target.closest(".seam-row");
+    if (!row) return;
+    var dxfPid = row.getAttribute("data-dxf-piece");
+    if (dxfPid) {
+      state.selectedPieceId = state.selectedPieceId === dxfPid ? null : dxfPid;
+      render2D();
+      renderSeamPanel();
     }
   });
 
-  if (currentMode === "seams" || hotSeam) {
-    seams.forEach((s, idx) => {
-      const p1 = s.p1 || [110, 80 + idx * 55];
-      const p2 = s.p2 || [310, 80 + idx * 55];
-      const hot = hotSeam === s.seam_id ? "hot" : "";
-      markup += `<path class="seam ${hot}" d="M${p1[0]},${p1[1]} Q${(p1[0]+p2[0])/2},${Math.min(p1[1],p2[1])-26} ${p2[0]},${p2[1]}"/>`;
-    });
+  /* =========================================================================
+   * 11. MULTI-FORMAT FILE IMPORT & EXPORT
+   * ========================================================================= */
+  async function handleImportedFile(file) {
+    if (!file) return;
+    var buf = await file.arrayBuffer();
+    var res = detectAndParseBundle(file.name, new Uint8Array(buf));
+    formatPill.textContent = res.badge || "样衣";
+
+    if (!res.supported) {
+      showToast("无法解析：" + res.label);
+      return;
+    }
+
+    var cleanTitle = file.name.replace(/\.[^.]+$/, "");
+
+    if (res.format === "dxf" && res.parsed) {
+      state.dxfData = res.parsed;
+      state.bundle = Object.assign({}, state.bundle, { style_name: cleanTitle });
+      state.svgZoom = 1.0;
+      state.svgPanX = 0;
+      state.svgPanY = 0;
+      if (state.heroIs3d) swapHero();
+      render2D();
+      renderSeamPanel();
+      showToast("已载入 DXF 纸样 · " + res.parsed.pieceCount + " 片");
+      return;
+    }
+
+    if (res.format === "obj" && res.parsed) {
+      state.mesh3d = buildObjRenderMesh(res.parsed);
+      state.bundle = Object.assign({}, state.bundle, { style_name: res.parsed.name || cleanTitle });
+      state.camZoom = 1.0;
+      if (!state.heroIs3d) swapHero();
+      render3D();
+      renderSeamPanel();
+      showToast("已载入三维网格 · " + res.parsed.triangleCount + " 面");
+      return;
+    }
+
+    if (res.format === "fit_maps_telemetry" && res.parsed) {
+      var doc = res.parsed;
+      state.redZoneCount = Number(doc.red_zone_count || (Array.isArray(doc.red_zones) ? doc.red_zones.length : 0));
+      state.telemetryBias = {
+        fit: Number((doc.channels && doc.channels.fit) || 0) * 0.25,
+        stress: Number((doc.channels && doc.channels.stress) || 0) * 0.25,
+        strain: Number((doc.channels && doc.channels.strain) || 0) * 0.25,
+        pressure: Number((doc.channels && doc.channels.pressure) || 0) * 0.25,
+        collision: state.redZoneCount > 0 ? 0.28 : 0
+      };
+      state.fitMode = state.redZoneCount > 0 ? "collision" : "fit";
+      capsule3d.querySelectorAll("[data-fit]").forEach(function (b) {
+        var active = b.getAttribute("data-fit") === state.fitMode;
+        b.classList.toggle("on", active && state.fitMode !== "collision");
+        b.classList.toggle("accent-on", active && state.fitMode === "collision");
+      });
+      updateFitLegend();
+      render3D();
+      renderSeamPanel();
+      showToast("已载入合体热图");
+      return;
+    }
+
+    if ((res.format === "lite_viewer_bundle" || res.format === "seam_graph" || res.format === "garment_json") && res.parsed) {
+      state.dxfData = null;
+      var parsed = res.parsed;
+      if (parsed.seam_graph) {
+        state.bundle = Object.assign({}, DEFAULT_BUNDLE, parsed);
+      } else if (Array.isArray(parsed.pieces)) {
+        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
+          style_name: parsed.style_name || cleanTitle,
+          seam_graph: parsed
+        });
+      } else if (Array.isArray(parsed.panels)) {
+        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
+          style_name: parsed.name || cleanTitle,
+          seam_graph: {
+            pieces: parsed.panels.map(function (p, i) {
+              return { id: p.id || ("p_" + i), name: p.name || ("裁片 " + (i + 1)) };
+            }),
+            seam_edges: (parsed.seams || []).map(function (s, i) {
+              return {
+                id: s.id || ("s_" + i),
+                edge_a: s.a && s.a.panel ? (s.a.panel + "." + (s.a.edge || s.a.side || "边")) : "边 A",
+                edge_b: s.b && s.b.panel ? (s.b.panel + "." + (s.b.edge || s.b.side || "边")) : "边 B",
+                ease_mm: Number(s.ease_mm || 0)
+              };
+            })
+          }
+        });
+      } else {
+        state.bundle = Object.assign({}, DEFAULT_BUNDLE, {
+          style_name: parsed.name || cleanTitle
+        });
+      }
+      render2D();
+      renderSeamPanel();
+      showToast("已载入" + res.label);
+      return;
+    }
+
+    // Binary containers (.fcraft, .zprj, .sproj, .glb)
+    state.bundle = Object.assign({}, state.bundle, { style_name: cleanTitle });
+    renderSeamPanel();
+    if (res.format === "glb") {
+      showToast("已识别 GLB 模型" + (res.meshCount != null ? " · " + res.meshCount + " 组" : ""));
+    } else if (res.parsed) {
+      showToast("已载入 " + res.label);
+    } else {
+      showToast("已识别 " + res.label + (res.entryCount ? " · " + res.entryCount + " 项" : ""));
+    }
   }
-  svg.innerHTML = markup;
 
-  const sil = document.getElementById("garmentSilhouette");
-  sil.setAttribute("fill", currentMode === "fit" ? "url(#fitGrad)" : "url(#clothGrad)");
-
-  const list = document.getElementById("seamList");
-  list.innerHTML = seams.map(s => `
-    <div class="seam-item ${hotSeam === s.seam_id ? "hot" : ""}" data-seam="${s.seam_id}">
-      <span>${s.edge_a} ↔ ${s.edge_b}</span>
-      <strong>${s.ease_mm >= 0 ? "+" : ""}${Number(s.ease_mm || 0).toFixed(1)} mm</strong>
-    </div>`).join("");
-
-  list.querySelectorAll(".seam-item").forEach(el => {
-    el.onmouseenter = () => { hotSeam = el.dataset.seam; render(); };
-    el.onmouseleave = () => { hotSeam = null; render(); };
+  fileInput.addEventListener("change", function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (f) handleImportedFile(f);
+    fileInput.value = "";
   });
-}
 
-document.getElementById("heroCapsule").addEventListener("click", (e) => {
-  if (e.target.tagName !== "BUTTON") return;
-  currentMode = e.target.dataset.mode;
-  document.querySelectorAll("#heroCapsule button").forEach(b => b.classList.toggle("on", b === e.target));
-  render();
-});
+  // Drag & drop across window
+  var dragDepth = 0;
+  window.addEventListener("dragenter", function (e) {
+    e.preventDefault();
+    dragDepth++;
+    document.body.classList.add("drag-over");
+  });
+  window.addEventListener("dragover", function (e) { e.preventDefault(); });
+  window.addEventListener("dragleave", function () {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) document.body.classList.remove("drag-over");
+  });
+  window.addEventListener("drop", function (e) {
+    e.preventDefault();
+    dragDepth = 0;
+    document.body.classList.remove("drag-over");
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleImportedFile(f);
+  });
 
-document.getElementById("swapBtn").addEventListener("click", () => {
-  swapped = !swapped;
-  const hero = document.getElementById("heroPane");
-  const side3d = document.getElementById("stage3dPane");
-  const tmp = hero.innerHTML;
-  hero.innerHTML = side3d.innerHTML;
-  side3d.innerHTML = tmp;
-  hero.className = swapped ? "pane stage-3d" : "pane stage-2d";
-  side3d.className = swapped ? "pane stage-2d" : "pane stage-3d";
-  if (!swapped) render();
-});
+  // Export clean bundle snapshot
+  exportBtn.addEventListener("click", function () {
+    var payload = {
+      style_name: state.bundle.style_name,
+      fit_mode: state.fitMode,
+      posture: POSTURES[state.postureIdx].label,
+      drc_gate: state.bundle.drc_gate,
+      seam_graph: state.dxfData ? { pieces: state.dxfData.pieces.map(function (p) { return { id: p.id, name: p.name, bounds: p.bounds }; }) } : state.bundle.seam_graph
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (state.bundle.style_name || "garment") + "-bundle.json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    showToast("已导出样衣快照");
+  });
 
-document.getElementById("fileInput").addEventListener("change", async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  const ext = file.name.split(".").pop().toLowerCase();
-  document.querySelectorAll(".fmt").forEach(el => el.classList.toggle("active", el.dataset.fmt === ext));
-  if (ext === "json") {
-    try {
-      const parsed = JSON.parse(await file.text());
-      currentBundle = parsed.seam_graph ? parsed : { style_name: file.name, drc_gate: { ok: true }, seam_graph: parsed };
-      render();
-    } catch (_) {}
-  } else {
-    currentBundle = { ...currentBundle, style_name: file.name };
-    render();
-  }
-});
+  window.addEventListener("resize", function () {
+    render3D();
+  });
 
-document.getElementById("exportBtn").addEventListener("click", () => {
-  const blob = new Blob([JSON.stringify(currentBundle, null, 2)], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "fashioncraft-lite-viewer-bundle.json";
-  a.click();
-});
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && state.poseAnimating && !state.rafId) {
+      state.rafId = requestAnimationFrame(tickAnimation);
+    }
+  });
 
-render();
+  /* =========================================================================
+   * 12. INITIAL RENDER
+   * ========================================================================= */
+  updateFitLegend();
+  render3D();
+  render2D();
+  renderSeamPanel();
+})();
 </script>
 </body>
 </html>
