@@ -10,16 +10,24 @@
 //! [clad-body]: https://github.com/datar-psa/clad-body/tree/a2140a74555a6382e1712ec1a5d8dc939b59e655
 
 use crate::{
-    avatar::SurfaceMesh,
-    avatar_animation::{AvatarAnimation, Marker, PoseKey},
+    avatar::{MeshCollider, SurfaceMesh},
+    avatar_animation::{AvatarAnimation, BODY_STEP_M, MIN_ITERATIONS, Marker, PoseKey},
     avatar_maker::{MacroBody, MacroTargets},
     avatar_measurements::{AvatarFrame, AvatarMeasurements, Landmark, LengthUnit, MeshRoles},
-    avatar_rig::Pose,
+    avatar_rig::{Pose, Rig},
     avatar_shape::{self, BodyMeasurements},
+    garment::{
+        CompiledGarment, GarmentTemplate,
+        presets::{
+            self, DressMeasurements, ShirtMeasurements, SkirtMeasurements, TshirtMeasurements,
+        },
+    },
+    model::State,
+    vbd::{VbdSettings, VbdSolver},
 };
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Reference points in the neutral dress-form frame, in metres.
 /// The floor is at Y = 0, +X is the wearer's left, and +Z faces forward.
@@ -234,6 +242,134 @@ impl AvatarPreset {
         }))
     }
 
+    /// Draft a T-shirt tailored to this preset's grounded neutral standing body so initial
+    /// panel placement clears the shoulders and arms instead of using 1.75 m mannequin heights.
+    pub fn draft_tshirt(&self, subdivisions: u32) -> Result<GarmentTemplate, String> {
+        let (surface, joints) = self.build_posed_surface(None)?;
+        let m = avatar_shape::measure(&surface, &joints)?;
+        let l_sh = joints
+            .get("joint-l-shoulder")
+            .copied()
+            .ok_or("Missing joint-l-shoulder landmark")?;
+        let r_sh = joints
+            .get("joint-r-shoulder")
+            .copied()
+            .ok_or("Missing joint-r-shoulder landmark")?;
+        let d = TshirtMeasurements::default();
+        let scale = m.height_m / 1.75;
+        presets::tshirt(
+            &TshirtMeasurements {
+                bust_m: m.bust_m,
+                hip_m: m.hip_m,
+                ease_m: d.ease_m,
+                length_m: d.length_m * scale,
+                shoulder_m: l_sh.distance(r_sh) + 0.08,
+                sleeve_m: d.sleeve_m * scale,
+                cuff_m: d.cuff_m,
+                top_m: l_sh.y.max(r_sh.y) + 0.09,
+            },
+            subdivisions,
+        )
+    }
+
+    /// Draft a skirt tailored to this preset's grounded neutral standing body.
+    pub fn draft_skirt(&self, subdivisions: u32) -> Result<GarmentTemplate, String> {
+        let (surface, joints) = self.build_posed_surface(None)?;
+        let m = avatar_shape::measure(&surface, &joints)?;
+        let [_, waist_y, hip_y] = avatar_shape::girth_heights(&surface, &joints)?;
+        let d = SkirtMeasurements::default();
+        presets::skirt(
+            &SkirtMeasurements {
+                waist_m: m.waist_m,
+                hip_m: m.hip_m,
+                ease_m: d.ease_m,
+                hip_depth_m: (waist_y - hip_y).max(0.10),
+                length_m: d.length_m * m.height_m / 1.75,
+                flare_m: d.flare_m,
+                waist_height_m: waist_y,
+            },
+            subdivisions,
+        )
+    }
+
+    /// Draft a sleeveless dress tailored to this preset's grounded neutral standing body.
+    pub fn draft_dress(&self, subdivisions: u32) -> Result<GarmentTemplate, String> {
+        let (surface, joints) = self.build_posed_surface(None)?;
+        let m = avatar_shape::measure(&surface, &joints)?;
+        let l_sh = joints
+            .get("joint-l-shoulder")
+            .copied()
+            .ok_or("Missing joint-l-shoulder landmark")?;
+        let r_sh = joints
+            .get("joint-r-shoulder")
+            .copied()
+            .ok_or("Missing joint-r-shoulder landmark")?;
+        let d = DressMeasurements::default();
+        let scale = m.height_m / 1.75;
+        presets::dress(
+            &DressMeasurements {
+                bust_m: m.bust_m,
+                hip_m: m.hip_m,
+                ease_m: d.ease_m,
+                length_m: d.length_m * scale,
+                shoulder_m: l_sh.distance(r_sh) + 0.03,
+                hip_depth_m: d.hip_depth_m * scale,
+                flare_m: d.flare_m,
+                top_m: l_sh.y.max(r_sh.y) + 0.09,
+            },
+            subdivisions,
+        )
+    }
+
+    /// Draft a set-in sleeve shirt tailored around this preset's grounded neutral standing body.
+    pub fn draft_shirt(&self, subdivisions: u32) -> Result<GarmentTemplate, String> {
+        let (surface, joints) = self.build_posed_surface(None)?;
+        let m = avatar_shape::measure(&surface, &joints)?;
+        let mut arms = [
+            [
+                joints
+                    .get("joint-l-shoulder")
+                    .copied()
+                    .ok_or("Missing joint-l-shoulder landmark")?,
+                joints
+                    .get("joint-l-elbow")
+                    .copied()
+                    .ok_or("Missing joint-l-elbow landmark")?,
+            ],
+            [
+                joints
+                    .get("joint-r-shoulder")
+                    .copied()
+                    .ok_or("Missing joint-r-shoulder landmark")?,
+                joints
+                    .get("joint-r-elbow")
+                    .copied()
+                    .ok_or("Missing joint-r-elbow landmark")?,
+            ],
+        ];
+        if arms[0][0].x < arms[1][0].x {
+            arms.swap(0, 1);
+        }
+        let s = ShirtMeasurements::default();
+        let scale = m.height_m / 1.75;
+        presets::shirt_around(
+            &ShirtMeasurements {
+                bust_m: m.bust_m,
+                hip_m: m.hip_m,
+                ease_m: s.ease_m,
+                length_m: s.length_m * scale,
+                shoulder_m: arms[0][0].distance(arms[1][0]) + 0.05,
+                upper_arm_m: s.upper_arm_m * m.bust_m / 0.88,
+                sleeve_m: s.sleeve_m * scale,
+                cuff_m: s.cuff_m * m.bust_m / 0.88,
+                top_m: arms[0][0].y.max(arms[1][0].y) + 0.09,
+                arms,
+            },
+            subdivisions,
+            Some(&surface.vertices),
+        )
+    }
+
     /// Seed a draft measurement document in the preset's neutral frame.
     /// The caller identifies the frame and meshes. The reference points need
     /// placement on the actual body before the caller confirms measurement paths.
@@ -270,7 +406,7 @@ impl AvatarPreset {
 }
 
 /// Stable identifiers for the ten diagnostic postures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostureId {
     APoseNeutral,
@@ -375,10 +511,10 @@ pub fn ten_posture_suite() -> [TryOnPosture; 10] {
             &[
                 ("clavicle.L", [0., -7., 0.]),
                 ("clavicle.R", [0., 7., 0.]),
-                ("upperarm01.L", [-74., 0., -48.]),
-                ("upperarm01.R", [-57., 0., 48.]),
-                ("lowerarm01.L", [0., 0., -86.]),
-                ("lowerarm01.R", [0., 0., 86.]),
+                ("upperarm01.L", [-78., 0., -30.]),
+                ("upperarm01.R", [-64., 0., 30.]),
+                ("lowerarm01.L", [0., 0., -98.]),
+                ("lowerarm01.R", [0., 0., 98.]),
             ],
         ),
         posture(
@@ -449,6 +585,429 @@ pub fn ten_posture_suite() -> [TryOnPosture; 10] {
             ],
         ),
     ]
+}
+
+/// Configuration for staged A-pose settle followed by progressive pose-interpolation VBD cloth
+/// simulation on an Anny-rigged Asian dress form.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PostureSimConfig {
+    /// VBD steps to close seams and settle cloth on neutral standing A-pose.
+    pub settle_steps: usize,
+    /// Post-transition VBD relaxation steps at the target posture.
+    pub relax_steps: usize,
+    /// Physical duration (seconds) of the A-pose -> target-pose motion.
+    pub transition_duration_s: f64,
+    /// Maximum per-substep displacement (m) for avatar vertices inside the cloth proximity halo.
+    /// Kept strictly below half the OGC contact radius (3 mm -> 1.5 mm) so limbs push cloth cleanly.
+    pub max_near_body_step_m: f64,
+    /// Maximum per-substep displacement (m) for avatar vertices outside the cloth proximity halo.
+    pub max_far_body_step_m: f64,
+    /// Half-width margin (m) expanding the cloth AABB to form the proximity halo.
+    pub proximity_margin_m: f64,
+    /// Optional RMS speed threshold (m/s) for early stopping during Stage 1 / Stage 3 once seams close.
+    pub settle_rms: Option<f64>,
+}
+
+impl Default for PostureSimConfig {
+    fn default() -> Self {
+        Self {
+            settle_steps: 45,
+            relax_steps: 15,
+            transition_duration_s: 1.0,
+            max_near_body_step_m: BODY_STEP_M,
+            max_far_body_step_m: 0.015,
+            proximity_margin_m: 0.06,
+            settle_rms: Some(0.02),
+        }
+    }
+}
+
+/// Reusable neutral A-pose base for simulating one or all 10 diagnostic postures without
+/// repeating Stage-1 garment sewing and draping.
+pub struct SettledAPose {
+    pub rest_surface: SurfaceMesh,
+    pub rest_joints: BTreeMap<String, DVec3>,
+    pub rig: Rig,
+    pub a_pose_state: State,
+    pub settle_steps_accepted: usize,
+    pub settle_stop_reason: Option<String>,
+}
+
+/// End-to-end result of staged VBD cloth simulation for one diagnostic posture.
+pub struct PostureSimResult {
+    pub posture: TryOnPosture,
+    /// Floor-grounded (`min_y = 0`) posed avatar mesh matching `state.x`.
+    pub surface: SurfaceMesh,
+    /// Cloth state co-translated with `surface` to `y = 0`.
+    pub state: State,
+    pub stage1_steps: usize,
+    pub transition_steps: usize,
+    pub relax_steps: usize,
+    pub total_steps: usize,
+    pub stop_reason: Option<String>,
+    /// Mean vertex displacement (m) from the initial flat pattern placement (in root frame).
+    pub mean_displacement_from_initial_m: f64,
+    /// Mean vertex displacement (m) from the settled A-pose baseline (in shared root frame,
+    /// measured before floor-grounding so rigid Y grounding does not inflate motion).
+    pub mean_displacement_from_a_pose_m: f64,
+    /// Maximum vertex displacement (m) from the settled A-pose baseline (in shared root frame).
+    pub max_displacement_from_a_pose_m: f64,
+}
+
+fn free_rms_speed(garment: &CompiledGarment, state: &State) -> f64 {
+    let mut sum_sq = 0.0;
+    let mut count = 0usize;
+    for (i, v) in state.v.iter().enumerate() {
+        if garment.mesh.pins[i].is_none() && !garment.inert[i] {
+            sum_sq += v.length_squared();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt()
+    }
+}
+
+fn cloth_aabb(x: &[DVec3], margin: f64) -> (DVec3, DVec3) {
+    let (min, max) = x.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+    );
+    let pad = DVec3::splat(margin);
+    (min - pad, max + pad)
+}
+
+fn in_box(p: DVec3, lo: DVec3, hi: DVec3) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+}
+
+fn skin_blended(
+    rig: &Rig,
+    rest: &SurfaceMesh,
+    from: &Pose,
+    to: &Pose,
+    fraction: f64,
+) -> SurfaceMesh {
+    let blend = from.blend(to, fraction);
+    let transforms = rig.transforms(|bone| blend.get(bone).copied().unwrap_or_default());
+    rig.skin(rest, &transforms)
+}
+
+/// Intermediate pose waypoints from neutral A-pose to `entry.pose` so articulated limbs
+/// follow a collision-free human kinematic path (e.g., lifting arms forward clear of the
+/// bust before crossing forearms in `arms_crossed_hug`).
+fn transition_waypoints(entry: &TryOnPosture) -> Vec<Pose> {
+    if entry.pose.is_empty() {
+        return Vec::new();
+    }
+    match entry.id {
+        PostureId::ArmsCrossedHug => {
+            // Waypoint 1: lift upper arms forward clear of the bust while keeping elbows open so
+            // forearms never sweep through the chest mesh before crossing.
+            let mut forward_clear = Pose::default();
+            for &(bone, angles) in &[
+                ("clavicle.L", [0., -7., 0.]),
+                ("clavicle.R", [0., 7., 0.]),
+                ("upperarm01.L", [-78., 0., -10.]),
+                ("upperarm01.R", [-64., 0., 10.]),
+            ] {
+                forward_clear.0.insert(bone.into(), angles);
+            }
+            vec![forward_clear, entry.pose.clone()]
+        }
+        _ => vec![entry.pose.clone()],
+    }
+}
+
+fn ground_pair(surface: &mut SurfaceMesh, state: &mut State) {
+    let min_y = surface
+        .vertices
+        .iter()
+        .map(|v| v.y)
+        .fold(f64::INFINITY, f64::min);
+    if min_y.is_finite() && min_y.abs() > 1e-6 {
+        for v in &mut surface.vertices {
+            v.y -= min_y;
+        }
+        for p in &mut state.x {
+            p.y -= min_y;
+        }
+    }
+}
+
+fn mean_max_displacement(a: &[DVec3], b: &[DVec3]) -> (f64, f64) {
+    if a.is_empty() || a.len() != b.len() {
+        return (0.0, 0.0);
+    }
+    let mut sum = 0.0;
+    let mut max_d = 0.0_f64;
+    for (p, q) in a.iter().zip(b) {
+        let d = p.distance(*q);
+        sum += d;
+        max_d = max_d.max(d);
+    }
+    (sum / a.len() as f64, max_d)
+}
+
+/// Stage 1: Settle `garment` cleanly onto the neutral standing A-pose of `preset`.
+pub fn settle_on_a_pose(
+    preset: &AvatarPreset,
+    garment: Arc<CompiledGarment>,
+    settings: &VbdSettings,
+    config: &PostureSimConfig,
+) -> Result<SettledAPose, String> {
+    let (rest_surface, rest_joints) = preset.build_posed_surface(None)?;
+    let rig = Rig::new(&rest_joints, &rest_surface)?;
+    let mut state = garment.initial_state.clone();
+    let mut steps_accepted = 0usize;
+    let mut run = || -> Result<(), String> {
+        let mut solver = VbdSolver::new(garment.clone(), Some(&rest_surface), &state)?;
+        for step_idx in 0..config.settle_steps {
+            let metrics = solver.step(&mut state, settings, None)?;
+            steps_accepted += 1;
+            if let Some(threshold) = config.settle_rms
+                && step_idx + 1 >= 20
+                && metrics.max_seam_gap_m < 0.005
+                && free_rms_speed(&garment, &state) <= threshold
+            {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let settle_stop_reason = run().err();
+    Ok(SettledAPose {
+        rest_surface,
+        rest_joints,
+        rig,
+        a_pose_state: state,
+        settle_steps_accepted: steps_accepted,
+        settle_stop_reason,
+    })
+}
+
+/// Stage 2 + 3: Progressively interpolate the avatar collider from the settled A-pose in `base`
+/// to `target`, stepping VBD with cloth-proximity displacement control and atomic bisection
+/// retry, then relax at the target pose and co-ground both avatar and cloth to `y = 0`.
+pub fn simulate_posture_from_a_pose(
+    base: &SettledAPose,
+    garment: Arc<CompiledGarment>,
+    target: PostureId,
+    settings: &VbdSettings,
+    config: &PostureSimConfig,
+) -> Result<PostureSimResult, String> {
+    let entry = posture_by_id(target.as_str())
+        .ok_or_else(|| format!("Unknown posture id: {}", target.as_str()))?;
+    let mut state = base.a_pose_state.clone();
+    let mut current_surface = base.rest_surface.clone();
+    let mut transition_steps = 0usize;
+    let mut relax_steps = 0usize;
+    let mut stop_reason = base.settle_stop_reason.clone();
+
+    if stop_reason.is_none() && !entry.pose.is_empty() {
+        let waypoints = transition_waypoints(&entry);
+        let segment_duration = config.transition_duration_s / waypoints.len().max(1) as f64;
+        let mut run_pose = || -> Result<(), String> {
+            let mut solver = VbdSolver::new(garment.clone(), Some(&current_surface), &state)?;
+            let max_transition_iters = 1600usize;
+            let mut prev_pose = Pose::default();
+            for target_pose in &waypoints {
+                let mut frac = 0.0_f64;
+                let mut hint_step = 0.05_f64;
+                while frac < 1.0 - 1e-12 {
+                    if transition_steps >= max_transition_iters {
+                        return Err(format!(
+                            "Progressive pose transition exceeded {max_transition_iters} steps at frac={frac:.4}"
+                        ));
+                    }
+                    let (cmin, cmax) = cloth_aabb(&state.x, config.proximity_margin_m);
+                    let mut step_frac = (1.0 - frac).min(hint_step);
+                    let mut next_surface = skin_blended(
+                        &base.rig,
+                        &base.rest_surface,
+                        &prev_pose,
+                        target_pose,
+                        (frac + step_frac).min(1.0),
+                    );
+                    for _ in 0..10 {
+                        let mut near_moved = 0.0_f64;
+                        let mut far_moved = 0.0_f64;
+                        for (a, b) in current_surface.vertices.iter().zip(&next_surface.vertices) {
+                            let d = a.distance(*b);
+                            far_moved = far_moved.max(d);
+                            if in_box(*a, cmin, cmax) || in_box(*b, cmin, cmax) {
+                                near_moved = near_moved.max(d);
+                            }
+                        }
+                        if near_moved <= config.max_near_body_step_m
+                            && far_moved <= config.max_far_body_step_m
+                        {
+                            break;
+                        }
+                        let near_ratio = if near_moved > config.max_near_body_step_m {
+                            config.max_near_body_step_m / near_moved
+                        } else {
+                            1.0
+                        };
+                        let far_ratio = if far_moved > config.max_far_body_step_m {
+                            config.max_far_body_step_m / far_moved
+                        } else {
+                            1.0
+                        };
+                        let shrink = (0.9 * near_ratio.min(far_ratio)).clamp(0.1, 0.9);
+                        let candidate = step_frac * shrink;
+                        if candidate < 1e-5 {
+                            break;
+                        }
+                        step_frac = candidate;
+                        next_surface = skin_blended(
+                            &base.rig,
+                            &base.rest_surface,
+                            &prev_pose,
+                            target_pose,
+                            (frac + step_frac).min(1.0),
+                        );
+                    }
+
+                    // Step VBD against next_surface; guard against obstacle tunneling across cloth
+                    // vertices (signed_distance <= 0) and bisect on tight-contact OGC rejection.
+                    let mut accepted = false;
+                    let mut last_err = None;
+                    let mut try_frac = step_frac;
+                    for retry in 0..10 {
+                        let next_frac = (frac + try_frac).min(1.0);
+                        if retry > 0 {
+                            next_surface = skin_blended(
+                                &base.rig,
+                                &base.rest_surface,
+                                &prev_pose,
+                                target_pose,
+                                next_frac,
+                            );
+                        }
+                        // Prevent the moving avatar skin from jumping across a compressed cloth
+                        // vertex onto its interior side where OGC's unsigned barrier would trap it.
+                        if let Ok(next_collider) =
+                            MeshCollider::new(Arc::new(next_surface.clone()), 500_000.0)
+                        {
+                            let min_sd = state
+                                .x
+                                .iter()
+                                .map(|&p| next_collider.signed_distance(p))
+                                .fold(f64::INFINITY, f64::min);
+                            if min_sd <= 1e-4 && try_frac > 1e-5 && retry < 9 {
+                                last_err = Some(format!(
+                                    "Avatar surface approached cloth within {min_sd:.6} m at frac={next_frac:.4}"
+                                ));
+                                try_frac *= 0.5;
+                                continue;
+                            }
+                        }
+                        let delta = next_frac - frac;
+                        let dt = (delta * segment_duration).clamp(1e-4, settings.dt);
+                        let mut step_cfg = settings.clone();
+                        step_cfg.dt = dt;
+                        step_cfg.iterations = ((settings.iterations as f64 * dt / settings.dt)
+                            .ceil() as usize)
+                            .clamp(MIN_ITERATIONS.min(settings.iterations), settings.iterations);
+                        solver.set_obstacle(&state.x, &next_surface)?;
+                        match solver.step(&mut state, &step_cfg, None) {
+                            Ok(_) => {
+                                frac = next_frac;
+                                current_surface = next_surface;
+                                transition_steps += 1;
+                                hint_step = (try_frac * 1.25).min(0.10);
+                                accepted = true;
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = solver.set_obstacle(&state.x, &current_surface);
+                                last_err = Some(e);
+                                try_frac *= 0.5;
+                                if try_frac < 1e-5 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !accepted {
+                        return Err(last_err.unwrap_or_else(|| {
+                            format!("Pose transition rejected at frac={frac:.4}")
+                        }));
+                    }
+                }
+                prev_pose = target_pose.clone();
+            }
+
+            // Stage 3: Relax at the target posture so inertial motion damps into true drape.
+            for r in 0..config.relax_steps {
+                solver.step(&mut state, settings, None)?;
+                relax_steps += 1;
+                if let Some(threshold) = config.settle_rms
+                    && r + 1 >= 8
+                    && free_rms_speed(&garment, &state) <= threshold
+                {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        stop_reason = run_pose().err();
+    }
+
+    let (mean_disp_init, _) = mean_max_displacement(&state.x, &garment.initial_state.x);
+    let (mean_disp_a, max_disp_a) = mean_max_displacement(&state.x, &base.a_pose_state.x);
+    ground_pair(&mut current_surface, &mut state);
+
+    Ok(PostureSimResult {
+        posture: entry,
+        surface: current_surface,
+        state,
+        stage1_steps: base.settle_steps_accepted,
+        transition_steps,
+        relax_steps,
+        total_steps: base.settle_steps_accepted + transition_steps + relax_steps,
+        stop_reason,
+        mean_displacement_from_initial_m: mean_disp_init,
+        mean_displacement_from_a_pose_m: mean_disp_a,
+        max_displacement_from_a_pose_m: max_disp_a,
+    })
+}
+
+/// Convenience helper: settle on neutral A-pose and simulate a single target posture.
+pub fn simulate_posture_on_preset(
+    preset: &AvatarPreset,
+    garment: Arc<CompiledGarment>,
+    target: PostureId,
+    settings: &VbdSettings,
+    config: &PostureSimConfig,
+) -> Result<PostureSimResult, String> {
+    let base = settle_on_a_pose(preset, garment.clone(), settings, config)?;
+    simulate_posture_from_a_pose(&base, garment, target, settings, config)
+}
+
+/// Run staged progressive cloth simulation across ALL 10 diagnostic postures from one shared
+/// settled A-pose baseline.
+pub fn simulate_ten_postures(
+    preset: &AvatarPreset,
+    garment: Arc<CompiledGarment>,
+    settings: &VbdSettings,
+    config: &PostureSimConfig,
+) -> Result<(SettledAPose, Vec<PostureSimResult>), String> {
+    let base = settle_on_a_pose(preset, garment.clone(), settings, config)?;
+    let mut results = Vec::with_capacity(10);
+    for entry in ten_posture_suite() {
+        results.push(simulate_posture_from_a_pose(
+            &base,
+            garment.clone(),
+            entry.id,
+            settings,
+            config,
+        )?);
+    }
+    Ok((base, results))
 }
 
 /// A diagnostic timeline with a half-second hold at each posture and 1.5-second
@@ -782,5 +1341,178 @@ mod tests {
             .fold(f64::INFINITY, f64::min);
         assert!(min_y.abs() < 1e-4, "seated avatar should be floor-grounded, got min_y={min_y}");
         assert!(posture_by_id("seated_90deg").is_some());
+    }
+
+    #[test]
+    fn ten_posture_cloth_simulation_succeeds_on_gbt_1335_165_88a() {
+        let preset = avatar_preset("gbt_1335_165_88a").unwrap();
+        let template = preset.draft_tshirt(1).unwrap();
+        let garment = Arc::new(template.compile().unwrap());
+        let settings = crate::atelier_bridge::recommended_vbd_settings(50.0);
+        let config = PostureSimConfig::default();
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (base, results) = pool
+            .install(|| simulate_ten_postures(preset, garment.clone(), &settings, &config))
+            .unwrap();
+
+        assert!(base.settle_stop_reason.is_none());
+        assert_eq!(results.len(), 10);
+
+        let expected_ids: Vec<_> = ten_posture_suite().iter().map(|p| p.id).collect();
+        let got_ids: Vec<_> = results.iter().map(|r| r.posture.id).collect();
+        assert_eq!(got_ids, expected_ids);
+
+        let mut root_positions: BTreeMap<PostureId, Vec<DVec3>> = BTreeMap::new();
+        for res in &results {
+            let pid = res.posture.id.as_str();
+            assert!(
+                res.stop_reason.is_none(),
+                "{pid} stopped early: {:?}",
+                res.stop_reason
+            );
+            assert!(res.total_steps > 0, "{pid} accepted 0 steps");
+            assert!(res.state.time.is_finite(), "{pid} non-finite time");
+            assert!(
+                res.state
+                    .x
+                    .iter()
+                    .chain(&res.state.v)
+                    .all(|v| v.length_squared().is_finite()),
+                "{pid} produced non-finite cloth state"
+            );
+            assert!(
+                res.surface
+                    .vertices
+                    .iter()
+                    .all(|v| v.length_squared().is_finite()),
+                "{pid} produced non-finite avatar surface"
+            );
+
+            // Floor grounding check on posed avatar surface.
+            let min_y = res
+                .surface
+                .vertices
+                .iter()
+                .map(|v| v.y)
+                .fold(f64::INFINITY, f64::min);
+            assert!(min_y.abs() < 1e-4, "{pid} avatar not grounded: min_y={min_y}");
+
+            // Valid non-degenerate cloth surface normals on every triangle (matching OGC / fit-maps).
+            for tri in &garment.mesh.triangles {
+                let [a, b, c] = tri.vertices.map(|i| res.state.x[i]);
+                assert!(
+                    !crate::ogc::initial_face_is_degenerate(a, b, c),
+                    "{pid} has degenerate cloth triangle"
+                );
+                let unit_n = (b - a).cross(c - a).normalize();
+                assert!(
+                    unit_n.is_finite() && (unit_n.length() - 1.0).abs() < 1e-6,
+                    "{pid} has invalid cloth triangle normal: {unit_n:?}"
+                );
+            }
+
+            // Zero avatar penetration and bounded seam gap / strain.
+            let collider = MeshCollider::new(Arc::new(res.surface.clone()), 500_000.0).unwrap();
+            let max_pen_mm = res
+                .state
+                .x
+                .iter()
+                .map(|&p| (-1000.0 * collider.signed_distance(p)).max(0.0))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_pen_mm <= 1e-6,
+                "{pid} penetrated avatar by {max_pen_mm:.4} mm"
+            );
+
+            let max_seam_gap_mm = garment
+                .seams
+                .iter()
+                .flat_map(|s| &s.probes)
+                .map(|probe| 1000.0 * probe.gap(&res.state.x).length())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_seam_gap_mm < 5.0,
+                "{pid} open seam gap too large: {max_seam_gap_mm:.2} mm"
+            );
+
+            let mut strains: Vec<f64> = garment
+                .mesh
+                .triangles
+                .iter()
+                .map(|tri| {
+                    let mat = &garment.materials[tri.material];
+                    let fiber = crate::energy::fiber_frame(&res.state.x, tri, mat);
+                    let [warp, weft] = fiber.stretch;
+                    let [a, b] = [warp * warp, weft * weft];
+                    let shear = warp * weft * fiber.shear_cosine;
+                    let largest = (0.5 * (a + b + (a - b).hypot(2.0 * shear))).sqrt();
+                    100.0 * (largest - 1.0).max(0.0)
+                })
+                .collect();
+            let max_strain_pct = strains.iter().copied().fold(0.0_f64, f64::max);
+            let rank = strains.len() - strains.len() / 20 - 1;
+            let p95_strain_pct = *strains.select_nth_unstable_by(rank, f64::total_cmp).1;
+            assert!(
+                p95_strain_pct < 25.0 && max_strain_pct < 75.0,
+                "{pid} excessive strain: p95={p95_strain_pct:.2}%, max={max_strain_pct:.2}%"
+            );
+
+            // Real posture-driven cloth motion (never identical static geometry).
+            assert!(
+                res.mean_displacement_from_initial_m > 0.05,
+                "{pid} did not drape away from initial flat placement: {:.4} m",
+                res.mean_displacement_from_initial_m
+            );
+            if res.posture.id != PostureId::APoseNeutral {
+                assert!(
+                    res.transition_steps > 0,
+                    "{pid} took 0 transition steps"
+                );
+                assert!(
+                    res.mean_displacement_from_a_pose_m > 0.01
+                        && res.max_displacement_from_a_pose_m > 0.05,
+                    "{pid} did not deform distinctly from A-pose: mean={:.4} m, max={:.4} m",
+                    res.mean_displacement_from_a_pose_m,
+                    res.max_displacement_from_a_pose_m
+                );
+            }
+            // Shift back to centroid-free frame to compare pure garment shapes across key poses.
+            let mean = res.state.x.iter().copied().sum::<DVec3>() / res.state.x.len() as f64;
+            root_positions.insert(
+                res.posture.id,
+                res.state.x.iter().map(|&p| p - mean).collect(),
+            );
+        }
+
+        // Verify extreme diagnostic postures produce distinct draped garment shapes.
+        let key_poses = [
+            PostureId::APoseNeutral,
+            PostureId::ArmsRaisedHigh,
+            PostureId::ArmsCrossedHug,
+            PostureId::TorsoBendForward,
+            PostureId::Seated90Deg,
+        ];
+        for i in 0..key_poses.len() {
+            for j in (i + 1)..key_poses.len() {
+                let (a, b) = (&root_positions[&key_poses[i]], &root_positions[&key_poses[j]]);
+                let rms = (a
+                    .iter()
+                    .zip(b)
+                    .map(|(p, q)| p.distance_squared(*q))
+                    .sum::<f64>()
+                    / a.len() as f64)
+                    .sqrt();
+                assert!(
+                    rms > 0.025,
+                    "Postures {:?} and {:?} produced near-identical garment shape (rms={rms:.4} m)",
+                    key_poses[i],
+                    key_poses[j]
+                );
+            }
+        }
     }
 }

@@ -856,35 +856,87 @@ fn simulate_cpu(
     particle_distance_mm: f64,
     steps: u32,
 ) -> Result<SimulationRun, String> {
-    let (avatar, posture_used) = resolve_mcp_avatar(avatar_path, avatar_preset, posture)?;
     let settings = atelier_bridge::recommended_vbd_settings(particle_distance_mm);
-    let mut state = mesh.initial_state.clone();
     let workers = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
         .map_err(|e| e.to_string())?;
-    let metrics = workers
-        .install(|| {
-            let mut solver = VbdSolver::new(mesh.clone(), avatar.as_ref(), &state)?;
-            let mut metrics = solver.step(&mut state, &settings, None)?;
-            for _ in 1..steps {
-                metrics = solver.step(&mut state, &settings, None)?;
+    let asian_preset = if avatar_path.is_none() {
+        avatar_preset.and_then(atelier_avatars::avatar_preset)
+    } else {
+        None
+    };
+
+    let (avatar, posture_used, state, completed_steps, metrics_summary) =
+        if let Some(preset) = asian_preset {
+            let target = posture.unwrap_or(PostureId::APoseNeutral);
+            let config = atelier_avatars::PostureSimConfig {
+                settle_steps: (steps as usize).max(30),
+                ..atelier_avatars::PostureSimConfig::default()
+            };
+            let sim = workers
+                .install(|| {
+                    atelier_avatars::simulate_posture_on_preset(
+                        preset,
+                        mesh.clone(),
+                        target,
+                        &settings,
+                        &config,
+                    )
+                })
+                .map_err(|e| agent_headless::name_faces_in(&mesh, &mesh.initial_state.x, &e))?;
+            if let Some(reason) = sim.stop_reason {
+                return Err(agent_headless::name_faces_in(&mesh, &sim.state.x, &reason));
             }
-            Ok::<_, String>(metrics)
-        })
-        .map_err(|e| agent_headless::name_faces_in(&mesh, &state.x, &e))?;
-    let telemetry = json!({
-        "completed_steps": steps,
+            let summary = json!({
+                "stage1_steps": sim.stage1_steps,
+                "transition_steps": sim.transition_steps,
+                "relax_steps": sim.relax_steps,
+                "mean_displacement_from_a_pose_m": sim.mean_displacement_from_a_pose_m,
+                "max_displacement_from_a_pose_m": sim.max_displacement_from_a_pose_m,
+            });
+            (
+                Some(sim.surface),
+                Some(target.as_str().to_owned()),
+                sim.state,
+                sim.total_steps as u32,
+                Some(summary),
+            )
+        } else {
+            let (avatar, posture_used) = resolve_mcp_avatar(avatar_path, avatar_preset, posture)?;
+            let mut state = mesh.initial_state.clone();
+            let metrics = workers
+                .install(|| {
+                    let mut solver = VbdSolver::new(mesh.clone(), avatar.as_ref(), &state)?;
+                    let mut metrics = solver.step(&mut state, &settings, None)?;
+                    for _ in 1..steps {
+                        metrics = solver.step(&mut state, &settings, None)?;
+                    }
+                    Ok::<_, String>(metrics)
+                })
+                .map_err(|e| agent_headless::name_faces_in(&mesh, &state.x, &e))?;
+            let summary = json!({
+                "max_seam_gap_mm": metrics.max_seam_gap_m * 1000.0,
+                "extension_p95_pct": metrics.extension_p95_percent,
+                "extension_max_pct": metrics.extension_max_percent,
+                "contacts": metrics.contacts,
+            });
+            (avatar, posture_used, state, steps, Some(summary))
+        };
+    let mut telemetry = json!({
+        "completed_steps": completed_steps,
         "simulated_seconds": state.time,
-        "max_seam_gap_mm": metrics.max_seam_gap_m * 1000.0,
-        "extension_p95_pct": metrics.extension_p95_percent,
-        "extension_max_pct": metrics.extension_max_percent,
-        "contacts": metrics.contacts,
         "max_speed_m_per_s": state.v.iter().map(|v| v.length()).fold(0.0, f64::max),
         "avatar_used": avatar.is_some(),
         "posture_used": posture_used,
         "particle_distance_mm": particle_distance_mm,
     });
+    if let (Some(dst), Some(src)) = (
+        telemetry.as_object_mut(),
+        metrics_summary.and_then(|v| v.as_object().cloned()),
+    ) {
+        dst.extend(src);
+    }
     Ok(SimulationRun {
         template,
         mesh,
